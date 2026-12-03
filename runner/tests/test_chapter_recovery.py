@@ -42,6 +42,17 @@ class ChapterRecoveryTests(unittest.TestCase):
             self.assertEqual(drafts[lang].takeaways,['A fact'])
         self.assertEqual(self.editor.fact_errors.call_count,4)
 
+    def test_repaired_quote_passes_language_check_and_gets_fresh_review(self):
+        from daily_signal.editor import Editor
+        c = chapter('one')
+        c.claims[0].quote = 'alpha beta'
+        story = {'id':'one','text':'alpha\nbeta gamma'}
+        self.editor.repair_evidence.side_effect = lambda *args: Editor.repair_evidence(self.editor,*args)
+        self.editor.ask.return_value = self.review
+        saved,_ = check_chapter(self.editor,story,c,'2026-01-02','en',350,self.folder)
+        self.assertEqual(saved.claims[0].quote, 'alpha\nbeta')
+        self.assertEqual(self.editor.ask.call_count,1)
+
     def test_english_prose_in_mandarin_checkpoint_cannot_be_approved(self):
         from daily_signal.chapters import material_issues
         self.assertTrue(material_issues(chapter('one'),self.stories[0],'zh'))

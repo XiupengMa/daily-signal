@@ -65,7 +65,7 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
             repaired = editor.repair_evidence(shell,[story],language,revision)
             if repaired:
                 chapter = repaired.chapters[0]
-                issues = material_issues(chapter,story)
+                issues = material_issues(chapter,story,language)
         if not issues:
             review = editor.ask(f'{language}-chapter-check-{story["id"]}-{revision}',
                 'Evaluate this chapter against its original source, without reference to any other review. '
