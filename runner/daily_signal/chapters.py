@@ -1,32 +1,42 @@
 """Recover independently checked bilingual chapters from incomplete edition drafts."""
 import json
 from .core import LANGUAGES, digest, save, units
-from .editor import Candidate, Chapter, Draft, NoEligibleDraft, Review
+from .editor import Candidate, Chapter, Draft, NoEligibleDraft, Review, findings, language_issue
 
 MAX_CHAPTER_REPAIRS = 2
 SCORES = ('accuracy', 'fidelity', 'fluency', 'coverage', 'terminology')
 
 
-def material_issues(chapter, story):
+def material_issues(chapter, story, language):
     if chapter.source_id != story['id'] or not all(x.strip() for x in (chapter.title, chapter.summary, chapter.script)):
         return ['Return the requested source ID and complete title, summary and script.']
+    issue = language_issue(chapter,language)
+    if issue:
+        return [issue]
     if len(chapter.claims) < 3:
         return ['Provide at least three supported claims.']
     return [f'Replace the evidence for {c.claim!r} with an exact supporting span.'
             for c in chapter.claims if c.source_id != story['id'] or not c.quote.strip() or c.quote not in story['text']]
 
 
-def read_seed(folder, language):
-    best = folder / f'{language}-best.json'
-    if not best.exists():
-        return {}
-    attempt = int(json.loads(best.read_text())['attempt'])
-    draft = Draft.model_validate_json((folder / f'{language}-draft-{attempt}.json').read_text())
-    return {c.source_id:c for c in draft.chapters}
+def read_seed(folder, language, stories):
+    # A previous failure in the first language may have prevented the other editor
+    # from rebuilding its best marker. Rank the saved same-language evidence directly.
+    best = None
+    for path in folder.glob(f'{language}-draft-*.json'):
+        attempt = int(path.stem.rsplit('-',1)[1])
+        draft = Draft.model_validate_json(path.read_text())
+        review_path = folder/f'{language}-review-{attempt}.json'
+        review = Review.model_validate_json(review_path.read_text()) if review_path.exists() else None
+        candidate = Candidate(attempt,draft,review,findings(draft,stories,language))
+        if best is None or (candidate.rank,-attempt) > (best.rank,-best.attempt):
+            best = candidate
+    return {c.source_id:c for c in best.draft.chapters} if best else {}
 
 
 def check_chapter(editor, story, seed, day, language, target, folder, feedback=()):
-    identity = digest(['chapter-v1', story, day, language, target, seed.model_dump() if seed else None, list(feedback)])
+    output_language = '简体中文。标题、摘要和正文必须直接根据原文用自然的普通话撰写。仅证据引文保留原文。' if language=='zh' else 'English. Write the title, summary and narration in English.'
+    identity = digest(['chapter-v2', story, day, language, target, seed.model_dump() if seed else None, list(feedback)])
     path = folder / f'chapter-{identity}.json'
     saved = json.loads(path.read_text()) if path.exists() else {}
     if saved.get('status') == 'omitted':
@@ -34,7 +44,7 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
     if saved.get('status') == 'approved':
         chapter = Chapter.model_validate(saved['chapter'])
         review = Review.model_validate(saved['review'])
-        if not material_issues(chapter, story) and not review.critical_errors and min(review.accuracy,review.fidelity)>=90:
+        if not material_issues(chapter, story, language) and not review.critical_errors and min(review.accuracy,review.fidelity)>=90:
             return chapter, review
         raise RuntimeError('Invalid approved chapter checkpoint')
     chapter = Chapter.model_validate(saved['chapter']) if saved.get('chapter') else seed
@@ -43,13 +53,13 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
     for revision in range(first, MAX_CHAPTER_REPAIRS + 1):
         if chapter is None or revision or feedback:
             chapter = editor.ask(f'{language}-chapter-edit-{story["id"]}-{revision}',
-                f'Edit this one chapter directly from the original reporting in {language}. Preserve correct public '
+                f'Edit this one chapter directly from the original reporting. Output language: {output_language} Preserve correct public '
                 f'passages and fix each listed issue in all fields. Aim for {target} spoken units. Explain what '
                 'was newly disclosed, attribution and why it matters. Never infer a year from a month or reverse '
                 'actor and recipient. Omit an ambiguous claim. Paraphrase naturally. Include 3-6 supported claims '
                 'with exact original-language excerpts. Mention community reactions only from sampled comments.',
                 {'day':day,'source':story,'chapter':chapter.model_dump() if chapter else None,'issues':issues}, Chapter, 5000)
-        issues = material_issues(chapter, story)
+        issues = material_issues(chapter, story, language)
         if issues and all(issue.startswith('Replace the evidence') for issue in issues):
             shell = Draft(title='',description='',intro='',closing='',takeaways=[],glossary=[],chapters=[chapter])
             repaired = editor.repair_evidence(shell,[story],language,revision)
@@ -73,7 +83,7 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
     return None
 
 
-def assemble(checked, language, day):
+def assemble(checked, language, day, *, simple=False):
     chapters = [pair[0] for pair in checked]
     zh = language == 'zh'
     title = ('科技简报：' if zh else 'Daily brief — ') + chapters[0].title
@@ -84,6 +94,10 @@ def assemble(checked, language, day):
         takeaways=[c.summary for c in chapters], glossary=[])
     review = Review(**{name:min(getattr(pair[1],name) for pair in checked) for name in SCORES},
                     critical_errors=[],corrections=[])
+    if simple:
+        draft.title = '每日科技简报' if zh else 'Daily technology brief'
+        draft.description = f'本期收录{len(chapters)}篇科技报道。' if zh else f'This edition covers {len(chapters)} technology stories.'
+        draft.takeaways = []
     return draft,review
 
 
@@ -98,7 +112,7 @@ def edit_edition(editor, stories, day, folder):
         return stories,drafts,reviews
 
     complete = set(drafts)
-    seeds = {lang:read_seed(folder,lang) for lang in LANGUAGES}
+    seeds = {lang:read_seed(folder,lang,stories) for lang in LANGUAGES}
     checked = {lang:{} for lang in LANGUAGES}
     retained = []
     for story in stories:
@@ -117,26 +131,54 @@ def edit_edition(editor, stories, day, folder):
 
     # An additional blind review checks the assembled edition. Only remove a story if
     # a material issue is attributable to that chapter, in either language.
+    repaired = set()
     while retained:
         drop = set()
+        changed = False
         for lang in LANGUAGES:
             if lang in complete and retained == stories:
                 continue
             pairs = [checked[lang][s['id']] for s in retained]
-            draft,review = assemble(pairs,lang,day)
-            size = units(' '.join([draft.intro, *(c.script for c in draft.chapters),draft.closing]),lang)
-            if size > (5500 if lang=='zh' else 2850):
-                drop.add(retained[-1]['id'])
-                break
             cache = folder / ('assembly-'+digest([day,lang,[s['id'] for s in retained]])[:24])
             cache.mkdir(exist_ok=True)
-            errors = editor.fact_errors(Candidate(1,draft,review,[]),retained,day,lang,cache)
-            for error in errors:
-                sid = error.partition(':')[0]
-                if sid not in {s['id'] for s in retained}:
+            for simple in (False, True):
+                draft,review = assemble(pairs,lang,day,simple=simple)
+                size = units(' '.join([draft.intro, *(c.script for c in draft.chapters),draft.closing]),lang)
+                if size > (5500 if lang=='zh' else 2850):
+                    drop.add(retained[-1]['id'])
+                    break
+                errors = editor.fact_errors(Candidate(1+int(simple),draft,review,[]),retained,day,lang,cache)
+                chapter_errors = {}
+                for story in retained:
+                    sid = story['id']
+                    relevant = [error for error in errors if error.startswith(sid+':')]
+                    if relevant:
+                        chapter_errors[sid] = relevant
+                if chapter_errors:
+                    for story in retained:
+                        sid = story['id']
+                        if sid not in chapter_errors:
+                            continue
+                        if (lang,sid) in repaired:
+                            drop.add(sid)
+                            continue
+                        repaired.add((lang,sid))
+                        target = units(checked[lang][sid][0].script,lang)
+                        result = check_chapter(editor,story,checked[lang][sid][0],day,lang,target,folder,
+                                               feedback=chapter_errors[sid])
+                        if result is None:
+                            drop.add(sid)
+                        else:
+                            checked[lang][sid] = result
+                            changed = True
+                    break
+                if not errors:
+                    drafts[lang],reviews[lang] = draft,review
+                    break
+                if simple:
                     raise NoEligibleDraft(f'{lang} assembled edition has an unresolved edition-level finding')
-                drop.add(sid)
-            drafts[lang],reviews[lang] = draft,review
+        if changed and not drop:
+            continue
         if not drop:
             save(folder/'chapter-selection.json',{'retained':[s['id'] for s in retained],
                  'omitted':[s['id'] for s in stories if s not in retained]})

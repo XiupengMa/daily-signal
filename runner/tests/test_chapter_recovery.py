@@ -22,7 +22,7 @@ class ChapterRecoveryTests(unittest.TestCase):
     def test_persist_approved_chapter_and_edit_only_rejected_one(self):
         c=chapter('one')
         self.editor.ask.side_effect=[self.review.model_copy(update={'accuracy':79}),c,self.review]
-        args=(self.editor,self.stories[0],c,'2026-01-02','zh',350,self.folder)
+        args=(self.editor,self.stories[0],c,'2026-01-02','en',350,self.folder)
         self.assertEqual(check_chapter(*args),(c,self.review))
         self.assertEqual(check_chapter(*args),(c,self.review))
         self.assertEqual(self.editor.ask.call_count,3)
@@ -31,9 +31,9 @@ class ChapterRecoveryTests(unittest.TestCase):
     def test_common_story_set_bookends_and_final_review(self):
         en,_=assemble([(chapter(s['id']),self.review) for s in self.stories],'en','2026-01-02')
         self.editor.write.side_effect=[(en,self.review),NoEligibleDraft()]
-        self.editor.fact_errors.side_effect=[[],['three: material contradiction'],[],[]]
-        def verify(editor,story,*args):
-            return None if story['id']=='two' else (chapter(story['id']),self.review)
+        self.editor.fact_errors.side_effect=[[],['three: material contradiction','Duplicated in takeaway'],[],[]]
+        def verify(editor,story,*args,**kwargs):
+            return None if story['id']=='two' or kwargs.get('feedback') else (chapter(story['id']),self.review)
         with patch('daily_signal.chapters.check_chapter',side_effect=verify):
             stories,drafts,_=edit_edition(self.editor,self.stories,'2026-01-02',self.folder)
         self.assertEqual([s['id'] for s in stories],['one'])
@@ -41,6 +41,13 @@ class ChapterRecoveryTests(unittest.TestCase):
             self.assertEqual([c.source_id for c in drafts[lang].chapters],['one'])
             self.assertEqual(drafts[lang].takeaways,['A fact'])
         self.assertEqual(self.editor.fact_errors.call_count,4)
+
+    def test_english_prose_in_mandarin_checkpoint_cannot_be_approved(self):
+        from daily_signal.chapters import material_issues
+        self.assertTrue(material_issues(chapter('one'),self.stories[0],'zh'))
+        c = chapter('one')
+        c.script = '这是一篇根据原始报道撰写的中文科技新闻。' * 12
+        self.assertFalse(material_issues(c,self.stories[0],'zh'))
 
     def test_zero_surviving_stories_fails_closed(self):
         self.editor.write.side_effect=NoEligibleDraft()

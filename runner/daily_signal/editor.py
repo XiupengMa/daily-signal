@@ -79,11 +79,28 @@ def script_limits(story_count, language):
     return (4200, 5500) if language == 'zh' else (2350, 2850)
 
 
+def language_issue(chapter, language):
+    """Check substantial public passages, allowing product names and short labels."""
+    for field in ('script', 'summary', 'title'):
+        value = getattr(chapter, field)
+        han = len(re.findall(r'[\u3400-\u9fff]', value))
+        words = len(re.findall(r'[A-Za-z]+', value))
+        if han + words < (6 if field == 'title' else 12):
+            continue
+        if language == 'zh' and han < (han + words) * .4:
+            return f'{chapter.source_id}: write the {field} in natural simplified Chinese (普通话).'
+        if language == 'en' and han > (han + words) * .5:
+            return f'{chapter.source_id}: write the {field} in spoken English.'
+    return None
+
+
 def findings(draft,stories,language):
     if [c.source_id for c in draft.chapters]!=[s['id'] for s in stories]:
         return ['Use exactly one chapter per selected story in this order: ' + ', '.join(s['id'] for s in stories)]
     source_map={s['id']:s for s in stories}; result=[]
     for c in draft.chapters:
+        issue = language_issue(c,language)
+        if issue: result.append(issue)
         if len(c.claims)<3: result.append(f'{c.source_id}: insufficient fact evidence')
         for claim in c.claims:
             if claim.source_id!=c.source_id or not claim.quote.strip() or claim.quote not in source_map[c.source_id]['text']:
