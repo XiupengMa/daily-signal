@@ -24,9 +24,13 @@ class ScheduledCatchUpTests(unittest.TestCase):
             editor.assert_not_called()
 
     def test_every_existing_claim_blocks_automatic_paid_retry_even_with_resume_env(self):
-        for state in ('generating', 'rendering', 'failed', 'published', 'unknown'):
+        for state in ('generating', 'rendering', 'published', 'unknown'):
             with self.subTest(state=state):
                 self.run_scheduled([response(404, {}), response(200, {'state': state})])
+
+    def test_unpublished_failed_job_is_visible_to_the_scheduler(self):
+        with self.assertRaisesRegex(RuntimeError,'unpublished'):
+            self.run_scheduled([response(404,{}), response(200,{'state':'failed'})])
 
     def test_existing_approved_edition_skips_before_job_lookup(self):
         self.run_scheduled([response(200, {'quality': {'policy': 'source-first-v1'}})])

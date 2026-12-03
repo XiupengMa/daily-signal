@@ -70,6 +70,8 @@ def collect(day):
         key=canonical(c['url'])
         if key in candidates:
             old=candidates[key]
+            if c.get('publishedAt') and not old.get('publishedAt'):
+                old.update(publisher=c['publisher'], publishedAt=c['publishedAt'])
             for k in ('hnId','points','comments','hnPostedAt'):
                 if c.get(k): old[k]=c[k]
         else: candidates[key]=c
@@ -79,7 +81,7 @@ def collect(day):
         try:
             data=httpx.get(url,timeout=30).raise_for_status().json()
             for h in data['hits']:
-                if not h.get('url','').startswith('https://'): continue
+                if not (h.get('url') or '').startswith('https://'): continue
                 add({'title':h['title'],'url':h['url'],'publisher':'HN-linked source','publishedAt':None,'hnPostedAt':h['created_at'],'hnId':h['objectID'],'points':h.get('points') or 0,'comments':h.get('num_comments') or 0})
             if page+1>=data['nbPages']: break
         except Exception as e: failures.append({'source':'HN','error':type(e).__name__});break
@@ -94,7 +96,7 @@ def collect(day):
                 if start<=published<end and e.get('link','').startswith('https://'):
                     add({'title':e.get('title',''),'url':e.link,'publisher':name,'publishedAt':published.isoformat(),'hnId':None,'points':0,'comments':0})
         except Exception as e: failures.append({'source':name,'error':type(e).__name__})
-    # Diversity before ranking: 18 HN + up to 4 from each publisher.
+    # Diversity before ranking: 30 HN + up to 4 from each publisher.
     selected=sorted([c for c in candidates.values() if c.get('hnId')],key=lambda c:engagement(c['points'],c['comments']),reverse=True)[:30]
     for name in FEEDS:
         selected.extend([c for c in candidates.values() if c['publisher']==name][:4])
@@ -102,7 +104,7 @@ def collect(day):
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool: articles=list(pool.map(article,selected))
     usable=[{**c,'id':f's{i+1}'} for i,c in enumerate(articles) if c['text']]
     failures.extend({'source':c['url'],'error':c['error']} for c in articles if not c['text'])
-    if len(usable)<6: raise RuntimeError(f'Only {len(usable)} usable original articles; refusing weak edition')
+    if not usable: raise RuntimeError('No usable original articles for this edition')
     return {'newsDate':day,'articles':usable,'failures':failures,'collectedAt':dt.datetime.now(dt.timezone.utc).isoformat()}
 
 def discussion(story):

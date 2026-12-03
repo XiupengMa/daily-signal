@@ -1,4 +1,4 @@
-"""OpenAI Realtime narration, exact sample timings, and captioned chapter videos."""
+"""Narration, exact sample timings, and captioned chapter videos."""
 import base64
 import difflib
 import hashlib
@@ -12,16 +12,30 @@ from pathlib import Path
 import websocket
 from PIL import Image, ImageDraw, ImageFont
 from .core import save, units, digest
+from .edge_speech import EdgeUnavailable, synthesize_edge
+
+MIN_DURATION_SECONDS = 15 * 60
+MAX_DURATION_SECONDS = 25 * 60
 
 RATE=24000
 VOICE_PRICES={
     'gpt-realtime-2.1-mini':{'text_in':.60,'text_out':2.40,'audio_in':10,'audio_out':20},
     'gpt-realtime-2.1':{'text_in':4,'text_out':24,'audio_in':32,'audio_out':64},
 }
-VOICE_PROFILES={
+OPENAI_VOICE_PROFILES={
     'en':{'model':'gpt-realtime-2.1-mini','voice':'marin'},
     'zh':{'model':'gpt-realtime-2.1','voice':'cedar'},
 }
+VOICE_PROFILES={
+    'en':{'provider':'edge','voice':'en-US-AndrewNeural','rate':'+0%'},
+    'zh':{'provider':'edge','voice':'zh-CN-YunyangNeural','rate':'+0%'},
+}
+
+def effective_profile(language, overrides=None):
+    overrides = overrides or {}
+    if 'model' in overrides or overrides.get('provider') == 'openai':
+        return {'provider':'openai', **OPENAI_VOICE_PROFILES[language], **overrides}
+    return {**VOICE_PROFILES[language], **overrides}
 
 MANDARIN_INSTRUCTIONS='''你是一位以标准普通话为母语的中文科技播客主播。逐字朗读用户提供的文稿，不添加开场白，不解释，不改写，不漏字。
 用自然、清晰的标准普通话发音，四声、轻声和变调准确，按完整词组连贯表达，不要逐字拼读。避免英语口音、英语式重音和夸张的播音腔。
@@ -63,8 +77,8 @@ def chunks(text, maximum=260):
 
 def synthesize(text,language,budget,model=None,voice=None,instructions=None):
     maximum=2048
-    model=model or VOICE_PROFILES[language]['model']
-    voice=voice or VOICE_PROFILES[language]['voice']
+    model=model or OPENAI_VOICE_PROFILES[language]['model']
+    voice=voice or OPENAI_VOICE_PROFILES[language]['voice']
     prices=VOICE_PRICES[model]  # Fail before sending if a model has no verified price.
     instructions=instructions or narration_instructions(language)
     instructions += ('\nThe input is a JSON object. Read only the string in its script field verbatim. '
@@ -108,11 +122,23 @@ def synthesize(text,language,budget,model=None,voice=None,instructions=None):
     return bytes(data),transcript,similarity
 
 def verified_speech(text,lang,budget,dest,index,voice_profile=None):
+    profile = effective_profile(lang, voice_profile)
+    if profile['provider'] == 'edge':
+        pcm, spoken = synthesize_edge(text, profile['voice'], profile['rate'])
+        similarity = difflib.SequenceMatcher(None, normalize(text), normalize(spoken), autojunk=False).ratio()
+        if similarity < .96:
+            error = NarrationMismatch(text, spoken, similarity)
+            save(dest/f'rejected-{index:04d}-edge.json', error.diagnostic)
+            raise error
+        return pcm, spoken, similarity
+    if profile['provider'] != 'openai':
+        raise ValueError('Unknown narration provider')
+    options = {k:v for k,v in profile.items() if k != 'provider'}
     # Only retry a completed, metered response rejected by the fidelity gate.
     # Transport failures/unknown charges are never automatically retried.
     for attempt in range(3):
         try:
-            return synthesize(text,lang,budget,**(voice_profile or {}))
+            return synthesize(text,lang,budget,**options)
         except NarrationMismatch as error:
             save(dest/f'rejected-{index:04d}-{attempt+1}.json',error.diagnostic)
             if attempt==2: raise
@@ -124,7 +150,7 @@ def write_wav(path,data):
 
 def cached_speech(text, lang, budget, dest, index, voice_profile=None):
     """Atomically checkpoint each verified chunk before starting another paid call."""
-    profile = {**VOICE_PROFILES[lang], **(voice_profile or {})}
+    profile = effective_profile(lang, voice_profile)
     identity = digest({'version': 'explicit-json-v1', 'text': text, 'lang': lang,
                        'profile': profile, 'instructions': profile.get('instructions') or narration_instructions(lang), 'rate': RATE})
     cache = dest / 'chunks'; cache.mkdir(parents=True, exist_ok=True)
@@ -146,7 +172,7 @@ def cached_speech(text, lang, budget, dest, index, voice_profile=None):
     return pcm, spoken, similarity
 
 
-def reuse_completed(folder, lang, sections, media_prefix, voice_profile=None):
+def reuse_completed(folder, lang, sections, media_prefix, voice_profile=None, minimum_duration=MIN_DURATION_SECONDS):
     """Validate saved complete recordings against the approved scripts before reuse."""
     timing_path = folder / lang / 'timings.json'
     paths = {ext: folder / f'{lang}.{ext}' for ext in ('mp3', 'mp4', 'jpg')}
@@ -156,7 +182,7 @@ def reuse_completed(folder, lang, sections, media_prefix, voice_profile=None):
     expected = [(text, s['title'], s['source'], i + 1) for i, s in enumerate(sections)
                 for text in chunks(s['script'], 160 if lang == 'zh' else 260)]
     actual = [(c['text'], c['title'], c['source'], c['chapter']) for c in saved['cues']]
-    if expected != actual or saved.get('voiceProfile') != (voice_profile or VOICE_PROFILES[lang]):
+    if not saved.get('voiceProfile') or expected != actual or effective_profile(lang, saved['voiceProfile']) != effective_profile(lang, voice_profile):
         return None
     if set(saved['starts']) != {s['id'] for s in sections}:
         raise RuntimeError('Saved recording has an invalid chapter map')
@@ -167,7 +193,7 @@ def reuse_completed(folder, lang, sections, media_prefix, voice_profile=None):
             raise RuntimeError('Saved recording failed transcript/timing validation')
         previous_end = cue['end']
     duration = probe(paths['mp3'])
-    if not 900 <= duration <= 1200 or abs(duration - saved['duration']) > .6 or abs(previous_end - duration) > .6:
+    if not minimum_duration <= duration <= MAX_DURATION_SECONDS or abs(duration - saved['duration']) > .6 or abs(previous_end - duration) > .6:
         raise RuntimeError('Saved recording failed duration validation')
     if abs(probe(paths['mp4']) - duration) > .6 or paths['mp4'].stat().st_size > 100 * 1024 * 1024:
         raise RuntimeError('Saved video failed validation')
@@ -214,13 +240,31 @@ def frame(path,date,lang,title,source,caption,index,total):
     d.text((998,660),'AI 语音 / AI voice',font=font(18),fill='#a7b2bf')
     im.save(path,quality=87)
 
-def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None,voice_profile=None):
+def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None,voice_profile=None, *, reduced=False):
+    minimum = 1 if reduced or len(stories) < 4 else MIN_DURATION_SECONDS
+    alternate = {'en': 'en-US-GuyNeural', 'zh': 'zh-CN-YunxiNeural'}[lang]
+    marker = folder / lang / 'fallback-voice.json'
+    if voice_profile is not None:
+        return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, minimum=minimum)
+    if not marker.exists():
+        try:
+            return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, None, minimum=minimum)
+        except EdgeUnavailable:
+            save(marker, {'voice': alternate})
+            print(f'{lang} primary voice unavailable; retrying entire track with {alternate}', flush=True)
+    if json.loads(marker.read_text()) != {'voice': alternate}:
+        raise RuntimeError('Unknown saved fallback voice')
+    return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, {'voice': alternate}, minimum=minimum)
+
+
+def render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, *, minimum=MIN_DURATION_SECONDS):
     media_prefix=media_prefix or date
     sections=[{'id':'intro','title':'开场' if lang=='zh' else 'Introduction','script':draft.intro,'source':'Daily Signal'}]
     byid={s['id']:s for s in stories}
     sections += [{'id':c.source_id,'title':c.title,'script':c.script,'source':byid[c.source_id]['url'].split('/')[2]} for c in draft.chapters]
     sections += [{'id':'closing','title':'总结' if lang=='zh' else 'Takeaways','script':draft.closing,'source':'Daily Signal'}]
-    reused=reuse_completed(folder,lang,sections,media_prefix,voice_profile)
+    minimum_duration = minimum
+    reused=reuse_completed(folder,lang,sections,media_prefix,voice_profile,minimum_duration)
     if reused:
         print(lang+' restored complete audio/video; no paid speech calls',flush=True)
         return reused
@@ -238,13 +282,18 @@ def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None
     raw_duration=len(all_audio)/(RATE*2)
     # Small pace correction only. Never pad with silence to manufacture a runtime.
     # Leave ten seconds for encoding tolerance while using the allowed runtime.
-    tempo=1.0 if 900<=raw_duration<=1200 else raw_duration/(920 if raw_duration<900 else 1190)
+    tempo = 1.0
+    if raw_duration < minimum_duration:
+        tempo = raw_duration / (minimum_duration + 20)
+    elif raw_duration > MAX_DURATION_SECONDS:
+        tempo = raw_duration / (MAX_DURATION_SECONDS - 10)
     if not .92<=tempo<=1.08: raise RuntimeError(f'{lang} recording is {raw_duration:.1f}s; outside duration/pacing gate')
     wav=dest/'full.wav';write_wav(wav,all_audio)
     mp3=folder/f'{lang}.mp3'
     command(['ffmpeg','-y','-v','error','-i',str(wav),'-af',f'atempo={tempo}', '-c:a','libmp3lame','-b:a','96k',str(mp3)])
     duration=probe(mp3)
-    if not 900<=duration<=1200: raise RuntimeError('Final audio duration outside 15–20 minutes')
+    if not minimum_duration <= duration <= MAX_DURATION_SECONDS:
+        raise RuntimeError('Final audio duration outside edition bounds')
     starts={k:v/tempo for k,v in starts.items()}
     for c in cues:c['start']/=tempo;c['end']/=tempo
     concat=[]
@@ -258,5 +307,5 @@ def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None
     command(['ffmpeg','-y','-v','error','-f','concat','-safe','0','-i',str(dest/'frames.txt'),'-i',str(mp3),'-c:v','libx264','-threads','2','-preset','veryfast','-crf','28','-pix_fmt','yuv420p','-r','2','-c:a','aac','-b:a','96k','-t',str(duration),'-movflags','+faststart',str(video)])
     command(['ffmpeg','-v','error','-i',str(video),'-f','null','-'])
     if abs(probe(video)-duration)>.6 or video.stat().st_size>100*1024*1024: raise RuntimeError('Video verification failed')
-    save(dest/'timings.json',{'duration':duration,'starts':starts,'tempo':tempo,'voiceProfile':voice_profile or VOICE_PROFILES[lang],'cues':cues,'fileHashes':{ext:hashlib.sha256((folder/f'{lang}.{ext}').read_bytes()).hexdigest() for ext in ('mp3','mp4','jpg')}})
+    save(dest/'timings.json',{'duration':duration,'starts':starts,'tempo':tempo,'voiceProfile':effective_profile(lang, voice_profile),'cues':cues,'fileHashes':{ext:hashlib.sha256((folder/f'{lang}.{ext}').read_bytes()).hexdigest() for ext in ('mp3','mp4','jpg')}})
     return {'audio':f'{media_prefix}/{lang}.mp3','video':f'{media_prefix}/{lang}.mp4','poster':f'{media_prefix}/{lang}.jpg','duration':duration},starts

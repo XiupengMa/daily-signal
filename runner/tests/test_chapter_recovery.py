@@ -1,0 +1,56 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from daily_signal.chapters import assemble, check_chapter, edit_edition
+from daily_signal.editor import Chapter, NoEligibleDraft, Review
+
+
+def chapter(key):
+    return Chapter(source_id=key,title=key,summary='A fact',script='A fact. '*100,
+                   claims=[{'claim':s,'quote':s,'source_id':key} for s in ('alpha','beta','gamma')])
+
+
+class ChapterRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.review = Review(fidelity=94,accuracy=96,terminology=95,fluency=93,coverage=93,critical_errors=[],corrections=[])
+        self.stories = [{'id':s,'text':'alpha beta gamma'} for s in ('one','two','three')]
+        self.editor = Mock()
+
+    def test_persist_approved_chapter_and_edit_only_rejected_one(self):
+        c=chapter('one')
+        self.editor.ask.side_effect=[self.review.model_copy(update={'accuracy':79}),c,self.review]
+        args=(self.editor,self.stories[0],c,'2026-01-02','zh',350,self.folder)
+        self.assertEqual(check_chapter(*args),(c,self.review))
+        self.assertEqual(check_chapter(*args),(c,self.review))
+        self.assertEqual(self.editor.ask.call_count,3)
+        self.assertEqual(self.editor.ask.call_args_list[1].args[1][:21],'Edit this one chapter')
+
+    def test_common_story_set_bookends_and_final_review(self):
+        en,_=assemble([(chapter(s['id']),self.review) for s in self.stories],'en','2026-01-02')
+        self.editor.write.side_effect=[(en,self.review),NoEligibleDraft()]
+        self.editor.fact_errors.side_effect=[[],['three: material contradiction'],[],[]]
+        def verify(editor,story,*args):
+            return None if story['id']=='two' else (chapter(story['id']),self.review)
+        with patch('daily_signal.chapters.check_chapter',side_effect=verify):
+            stories,drafts,_=edit_edition(self.editor,self.stories,'2026-01-02',self.folder)
+        self.assertEqual([s['id'] for s in stories],['one'])
+        for lang in ('en','zh'):
+            self.assertEqual([c.source_id for c in drafts[lang].chapters],['one'])
+            self.assertEqual(drafts[lang].takeaways,['A fact'])
+        self.assertEqual(self.editor.fact_errors.call_count,4)
+
+    def test_zero_surviving_stories_fails_closed(self):
+        self.editor.write.side_effect=NoEligibleDraft()
+        with patch('daily_signal.chapters.check_chapter',return_value=None):
+            with self.assertRaisesRegex(NoEligibleDraft,'No stories'):
+                edit_edition(self.editor,self.stories,'2026-01-02',self.folder)
+
+    def test_unresolved_edition_finding_cannot_approve_draft(self):
+        self.editor.write.side_effect=NoEligibleDraft()
+        self.editor.fact_errors.return_value=['Unsupported edition title']
+        with patch('daily_signal.chapters.check_chapter',side_effect=lambda e,s,*args:(chapter(s['id']),self.review)):
+            with self.assertRaisesRegex(NoEligibleDraft,'edition-level'):
+                edit_edition(self.editor,self.stories,'2026-01-02',self.folder)

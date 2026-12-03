@@ -43,6 +43,9 @@ def score(importance, points, comments):
 def units(text, lang):
     return len(re.findall(r'[\u3400-\u9fff]|[A-Za-z0-9]+', text)) if lang == 'zh' else len(text.split())
 
+class BudgetExceeded(RuntimeError):
+    pass
+
 class Budget:
     """Reserve the full possible request charge BEFORE sending. Unknown outcomes stay charged.
     A successful response replaces the reservation with metered usage. Unknown charges stay reserved.
@@ -55,7 +58,7 @@ class Budget:
     def spent(self): return sum(e['usd'] for e in self.entries)
     def reserve(self, label, usd):
         if self.spent + usd > self.limit:
-            raise RuntimeError(f'Daily API budget exhausted: ${self.spent:.3f} + ${usd:.3f} > ${self.limit:.2f}')
+            raise BudgetExceeded(f'Daily API budget exhausted: ${self.spent:.3f} + ${usd:.3f} > ${self.limit:.2f}')
         self.entries.append({'label': label, 'usd': usd, 'state': 'reserved'})
         save(self.path, self.entries); return len(self.entries)-1
     def settle(self, index, usd):

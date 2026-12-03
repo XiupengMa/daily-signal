@@ -34,9 +34,17 @@ class Publisher:
                 r=self.client.put('/api/upload',params={'key':track[kind]},content=data,headers={'Content-Type':ctype})
                 r.raise_for_status()
                 if r.json().get('size')!=len(data): raise RuntimeError('Media upload byte count mismatch')
+        self.probe_media(edition)
         r=self.client.post('/api/update',json=edition);r.raise_for_status()
         saved=self.get('/api/editions?date='+edition['date']);saved.raise_for_status()
         if saved.json()!=edition: raise RuntimeError('Published metadata differs from source')
+
+    def probe_media(self,edition):
         for lang in ('en','zh'):
-            r=self.client.get('/api/media/'+edition['media'][lang]['video'],headers={'Range':'bytes=0-1023'})
-            if r.status_code!=206: raise RuntimeError('Video byte-range playback failed')
+            track = edition['media'][lang]
+            for kind in ('audio', 'video'):
+                with self.client.stream('GET', '/api/media/'+track[kind], headers={'Range':'bytes=0-1023'}) as result:
+                    if result.status_code != 206 or not result.headers.get('Content-Range','').startswith('bytes 0-1023/'):
+                        raise RuntimeError(f'{lang} {kind} byte-range playback failed')
+                    if len(result.read()) != 1024:
+                        raise RuntimeError(f'{lang} {kind} playback probe was truncated')

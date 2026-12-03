@@ -24,7 +24,7 @@ jobs:
         working-directory: runner
     if: github.event.repository.private == true
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: {persist-credentials: false}
@@ -79,10 +79,13 @@ jobs:
           PRIOR_SPEND_DATE: ${{ vars.PRIOR_SPEND_DATE }}
           PRIOR_SPEND_USD: ${{ vars.PRIOR_SPEND_USD }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            python -m daily_signal --scheduled
-          else
-            python -m daily_signal
+          args=()
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then args+=(--scheduled); fi
+          if ! python -m daily_signal "${args[@]}"; then
+            day=$(TZ=America/Los_Angeles date +%F)
+            test -f "work/$day/transient-recovery.json" || exit 1
+            sleep 20
+            python -m daily_signal --retry-transient
           fi
       - name: Save private audit trail
         if: always()

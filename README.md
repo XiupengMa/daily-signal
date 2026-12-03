@@ -8,10 +8,10 @@ Daily Signal combines Hacker News discussion signals with reporting from technol
 
 ## What it does
 
-- Selects 4–8 distinct events from the previous day in `America/Los_Angeles`; HN submission dates alone do not establish an event date.
+- Selects 1–8 distinct events from the previous day in `America/Los_Angeles`; HN submission dates alone do not establish an event date.
 - Ranks 70% editorial significance and 30% logarithmic HN engagement. Comment excerpts are a small, nonrepresentative sample.
-- Writes English and Chinese independently, preserving evidence and terminology. A fresh review context scores fidelity, accuracy, terminology, fluency and coverage; all must reach 90/100, with no critical errors, within five drafts.
-- Targets 15–20 minutes **per language**. Validates rendered duration and transcript fidelity before publication.
+- Writes English and Chinese independently, preserving evidence and terminology. A fresh review context scores fidelity, accuracy, terminology, fluency and coverage; the target is 90/100 across all dimensions. Publication requires at least 90 for fidelity and accuracy, a separate factual check, and zero critical errors. Failed editions can recover individual chapters and publish the common verified stories in both languages.
+- Targets 15–25 minutes **per language** for full editions. Quiet days and editions reduced after bilingual review can be shorter. Validates rendered duration and transcript fidelity before publication.
 - Produces MP3 audio and MP4 caption cards with chapter timestamps, sources and AI-voice labeling. FFmpeg builds the video from the existing audio and local caption images, with no additional model/API calls.
 - Provides chapter navigation, a readable transcript, language switching, 15-second seeking, and playback speeds of 0.5×, 1×, 1.25×, 1.5×, 1.75× and 2×.
 - Reserves estimated API charges before each request, retains uncertain charges, and refuses paid backfills or duplicate daily runs.

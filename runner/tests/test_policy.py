@@ -42,14 +42,14 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             dest=Path(d)
             with patch('daily_signal.media.synthesize',side_effect=[NarrationMismatch('abc','ax',.5),(b'pcm','abc',1)]) as call:
-                self.assertEqual(verified_speech('abc','en',None,dest,0)[1],'abc')
+                self.assertEqual(verified_speech('abc','en',None,dest,0,{'provider':'openai'})[1],'abc')
                 self.assertEqual(call.call_count,2)
                 self.assertTrue((dest/'rejected-0000-1.json').exists())
             with patch('daily_signal.media.synthesize',side_effect=TimeoutError) as call:
-                with self.assertRaises(TimeoutError):verified_speech('abc','en',None,dest,1)
+                with self.assertRaises(TimeoutError):verified_speech('abc','en',None,dest,1,{'provider':'openai'})
                 self.assertEqual(call.call_count,1)
             with patch('daily_signal.media.synthesize',side_effect=NarrationMismatch('abc','ax',.5)) as call:
-                with self.assertRaises(NarrationMismatch):verified_speech('abc','en',None,dest,2)
+                with self.assertRaises(NarrationMismatch):verified_speech('abc','en',None,dest,2,{'provider':'openai'})
                 self.assertEqual(call.call_count,3)
 
     def test_comment_fragments_preserve_plain_and_html_text(self):
