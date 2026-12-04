@@ -1,10 +1,14 @@
 """Authenticated data-only publication. No redirects with credentials; no secrets in logs."""
+import hashlib
 import json
+import math
+import re
 import os
 import httpx
 from urllib.parse import urlsplit
 from .sources import safe_url
-from .core import save
+from .core import LANGUAGES
+from .media import chunks
 
 def publication_origin(value):
     """Require an explicit public HTTPS origin before attaching credentials."""
@@ -15,6 +19,42 @@ def publication_origin(value):
         raise ValueError('BRIEFING_SITE_URL must be an origin, without a path or query')
     safe_url(value)  # Reject private addresses, userinfo and nonstandard ports.
     return value.rstrip('/')
+
+def validate_delivery(edition, folder, uploaded):
+    chapters = edition.get('chapters') or []
+    stories = [item['id'] for item in edition['items']]
+    ids = [chapter['id'] for chapter in chapters]
+    if (not stories or len(set(ids)) != len(ids) or ids != ['intro', *stories, 'closing']
+            or [chapter.get('storyId') for chapter in chapters] != [None, *stories, None]):
+        raise RuntimeError('Chapter order differs from the selected stories')
+    hashes = {}
+    for lang in LANGUAGES:
+        track = edition['media'].get(lang, {})
+        if not track.get('audio') or not track['audio'].endswith('/'+lang+'.mp3'):
+            raise RuntimeError(f'{lang} MP3 is required')
+        duration = track['duration']
+        starts = {chapter['id']:chapter['start'][lang] for chapter in chapters}
+        times = list(starts.values())
+        if (not math.isfinite(duration) or times[0] != 0
+                or not all(a < b for a, b in zip(times, times[1:] + [duration]))):
+            raise RuntimeError(f'{lang} chapter timings are outside the recording')
+        scripts = [chapter['script'][lang] for chapter in chapters]
+        if not all(text.strip() for text in scripts) or '\n\n'.join(scripts) != edition['narration'][lang]:
+            raise RuntimeError(f'{lang} full transcript differs from chapter scripts')
+        if lang in uploaded:
+            saved = json.loads((folder/lang/'timings.json').read_text())
+            expected = [(i, text) for i, script in enumerate(scripts, 1)
+                        for text in chunks(script, 160 if lang == 'zh' else 260)]
+            cues = saved['cues']
+            actual = [(cue['chapter'],cue['text']) for cue in cues]
+            first_cues = [cue['start'] for i,cue in enumerate(cues)
+                          if i == 0 or cues[i-1]['chapter'] != cue['chapter']]
+            if (actual != expected or first_cues != times or starts != saved['starts']
+                    or not math.isclose(saved['duration'], duration, abs_tol=.6)):
+                raise RuntimeError(f'{lang} transcript or chapter timings differ from the rendered recording')
+            hashes[lang] = saved['fileHashes']['mp3']
+    return hashes
+
 
 class Publisher:
     def __init__(self):
@@ -27,16 +67,69 @@ class Publisher:
     def status(self,date,run_id,state,cost=0,message=''):
         self.client.patch('/api/jobs',json={'date':date,'runId':run_id,'state':state,'apiUsd':cost,'message':message[:240]}).raise_for_status()
     def publish(self,edition,folder,languages=None):
-        for lang,track in edition['media'].items():
-            if languages is not None and lang not in languages:continue
+        uploaded = set(LANGUAGES if languages is None else languages)
+        hashes = validate_delivery(edition, folder, uploaded)
+        expected = {}
+        for lang in LANGUAGES:
+            if lang not in uploaded:
+                continue
+            track = edition['media'][lang]
             for kind,ext,ctype in [('audio','mp3','audio/mpeg'),('video','mp4','video/mp4'),('poster','jpg','image/jpeg')]:
-                data=(folder/f'{lang}.{ext}').read_bytes()
+                if not track.get(kind):
+                    continue
+                data = (folder/f'{lang}.{ext}').read_bytes()
+                checksum = hashlib.sha256(data).hexdigest()
+                if kind == 'audio' and checksum != hashes[lang]:
+                    raise RuntimeError(f'{lang} MP3 differs from the rendered recording')
                 r=self.client.put('/api/upload',params={'key':track[kind]},content=data,headers={'Content-Type':ctype})
                 r.raise_for_status()
                 if r.json().get('size')!=len(data): raise RuntimeError('Media upload byte count mismatch')
+                expected[track[kind]] = (len(data), checksum)
+        self.probe_media(edition, expected)
         r=self.client.post('/api/update',json=edition);r.raise_for_status()
         saved=self.get('/api/editions?date='+edition['date']);saved.raise_for_status()
         if saved.json()!=edition: raise RuntimeError('Published metadata differs from source')
-        for lang in ('en','zh'):
-            r=self.client.get('/api/media/'+edition['media'][lang]['video'],headers={'Range':'bytes=0-1023'})
-            if r.status_code!=206: raise RuntimeError('Video byte-range playback failed')
+
+    def _read_range(self, key, start, end, label, checksum):
+        request = self.client.build_request('GET','/api/media/'+key,headers={'Range':f'bytes={start}-{end}'})
+        request.headers.pop('Authorization',None)
+        response = self.client.send(request, stream=True, auth=None)
+        try:
+            match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range',''))
+            if response.status_code != 206 or not match:
+                raise RuntimeError(f'{label} byte-range playback failed')
+            left,right,total = map(int, match.groups())
+            if total <= start or left != start or right != min(end,total-1):
+                raise RuntimeError(f'{label} returned the wrong byte range')
+            count = 0
+            for block in response.iter_bytes():
+                count += len(block)
+                if count > right-left+1:
+                    raise RuntimeError(f'{label} playback probe exceeded its range')
+                checksum.update(block)
+            if count != right-left+1:
+                raise RuntimeError(f'{label} playback probe was truncated')
+            return total
+        finally:
+            response.close()
+
+    def probe_media(self,edition,expected=None):
+        """Confirm anonymous range playback. Hash complete files once when first uploaded."""
+        for lang in LANGUAGES:
+            track = edition['media'][lang]
+            for kind in ('audio', 'video'):
+                if kind == 'video' and not track.get('video'):
+                    continue
+                key = track[kind]
+                label = f'{lang} {kind}'
+                checksum = hashlib.sha256()
+                size = self._read_range(key,0,1023,label,checksum)
+                if expected is None or key not in expected:
+                    continue
+                original_size, original_hash = expected[key]
+                if size != original_size:
+                    raise RuntimeError(f'{label} size differs from uploaded media')
+                if size > 1024 and self._read_range(key,1024,size-1,label,checksum) != size:
+                    raise RuntimeError(f'{label} size changed during playback')
+                if checksum.hexdigest() != original_hash:
+                    raise RuntimeError(f'{label} content differs from uploaded media')

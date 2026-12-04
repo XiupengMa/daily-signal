@@ -8,7 +8,7 @@ flowchart LR
   Originals --> ZH[Chinese draft and review]
   EN --> Gates[Evidence and quality gates]
   ZH --> Gates
-  Gates --> Voice[Speech and caption rendering]
+  Gates --> Voice[Verified audio and transcripts]
   Voice --> Auth[Authenticated data publication]
   Auth --> R2[Worker and R2 archive]
   R2 --> Player[Public chapter player]
@@ -18,11 +18,13 @@ The public site has no OpenAI credential or model-generation endpoint. Its write
 
 ## Quality and budget
 
-Selection checks the target date and exact evidence excerpt. Draft checks preserve story order, original-language evidence excerpts and length. A fresh-context review must pass all five scores and have no critical errors. Chinese writing and review receive original sources, never the English draft.
+Selection checks the target date and exact evidence excerpt. Draft checks preserve story order, original-language evidence excerpts and length. Each reported fact cites its article. A community reaction cites the individual sampled comment. The editor processes chapters in ranked order and retains up to five stories that pass in both languages. A repair changes the affected passage or private evidence entry and gets a fresh factual check. Both languages share the same final story list. A separate factual check blocks material errors. Chinese writing and review receive original sources, never the English draft.
 
-Speech is produced in bounded chunks. Transcript comparisons detect some omissions/additions; only known mismatches are retried, up to three attempts. Transport failures retain reserved cost rather than blindly retrying. Audio sample counts establish caption and chapter timing; final duration and byte-range playback are checked before completion.
+The default English and Mandarin narrators use the online Edge speech service through edge-tts. Speech is produced in bounded chunks. Transcript comparisons detect some omissions/additions; only known mismatches are retried, up to three attempts. Transport failures retain reserved cost rather than blindly retrying. Audio sample counts establish the chapter timestamps. Each publication includes matching transcripts and both languages’ MP3s. The runner checks duration, chapter order and byte-range playback. Videos reuse the narration and locally rendered caption cards; FFmpeg encoding adds no API calls. Encoding, storage and bandwidth are separate hosting/runner costs.
 
-The $2.40 ledger is a conservative estimate based on explicit prices and known usage. Uncertain requests remain reserved. A resumed failed job carries prior spending, and the shared daily claim prevents concurrent runs. A crashed/aborted job remains blocked rather than automatically regenerating. Do not manually reset its state without reconciling provider charges. The local ledger cannot constrain outside use of a key or hosting traffic.
+Verified speech chunks are atomically checkpointed as private WAV files and transcript/hash metadata. Explicit recovery validates the script, voice, audio format, transcript and hash before reuse. Completed recordings also undergo transcript, chapter and duration checks. Recovery never imports a prior cost ledger or resets cumulative spending. Saved artifacts survive ordinary failed jobs; hard runner loss or cancellation may prevent artifact upload.
+
+The $5.00 daily API ledger is a conservative estimate based on explicit prices and known usage. Uncertain requests remain reserved. A resumed failed job carries prior spending, and the shared daily claim prevents concurrent runs. A crashed/aborted job remains blocked rather than automatically regenerating. Do not manually reset its state without reconciling provider charges. The local ledger cannot constrain outside use of a key or hosting traffic.
 
 A source/model outage, failed evidence check, excessive length, failed quality gate or insufficient budget prevents publication; the previous edition remains readable. This is intentional. Scores are not a guarantee of truth, translation accuracy, rights clearance or natural pronunciation.
 

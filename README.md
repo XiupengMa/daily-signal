@@ -1,18 +1,18 @@
 # Daily Signal / 每日科技简报
 
-A source-first English and Mandarin technology briefing: original reporting → independent scripts → review → chaptered audio and captioned video.
+Daily Signal publishes an English and Mandarin technology briefing with chaptered audio and matching transcripts.
 
 Daily Signal combines Hacker News discussion signals with reporting from technology publications. Each language is written directly from original sources. The Chinese edition is **not a translation of the English summary**.
 
-中文：每天从原始报道独立撰写中英文简报，结合新闻价值与 Hacker News 讨论热度排序。先检查事实、日期、术语和文稿质量，再合成语音与字幕视频。中文口音仍有改进空间，自动评分不等于人工事实核查或听感评测。
+中文：每天从原始报道独立撰写中英文简报，结合新闻价值与 Hacker News 讨论热度排序。先核对事实、日期、术语和文稿，再生成两种语言的音频及对应逐章文稿。中文口音仍有改进空间，自动评分不等于人工事实核查或听感评测。
 
 ## What it does
 
-- Selects 4–8 distinct events from the previous day in `America/Los_Angeles`; HN submission dates alone do not establish an event date.
+- Ranks events from the previous day in `America/Los_Angeles` and publishes up to five verified stories, aiming for at least three. Quiet days can yield one or two. Each event date requires evidence from the reporting.
 - Ranks 70% editorial significance and 30% logarithmic HN engagement. Comment excerpts are a small, nonrepresentative sample.
-- Writes English and Chinese independently, preserving evidence and terminology. A fresh review context scores fidelity, accuracy, terminology, fluency and coverage; all must reach 90/100, with no critical errors, within five drafts.
-- Targets 15–20 minutes **per language**. Validates rendered duration and transcript fidelity before publication.
-- Produces MP3 audio and MP4 caption cards with chapter timestamps, sources and AI-voice labeling.
+- Writes English and Chinese independently, preserving evidence and terminology. A fresh review context scores fidelity, accuracy, terminology, fluency and coverage; the target is 90/100 across all dimensions. Publication requires at least 90 for fidelity and accuracy, a separate factual check, and zero critical errors. Failed editions can recover individual chapters and publish the common verified stories in both languages.
+- Targets 15–25 minutes **per language** for full editions. Quiet days and editions reduced after bilingual review can be shorter. Validates rendered duration and transcript fidelity before publication.
+- Publishes both MP3s with the exact chapter scripts used for narration, source links and language-specific timestamps. Run the private generator with `--include-video` to add captioned MP4s.
 - Provides chapter navigation, a readable transcript, language switching, 15-second seeking, and playback speeds of 0.5×, 1×, 1.25×, 1.5×, 1.75× and 2×.
 - Reserves estimated API charges before each request, retains uncertain charges, and refuses paid backfills or duplicate daily runs.
 
@@ -53,7 +53,7 @@ Read [deployment](docs/deployment.md), [architecture and limits](docs/architectu
 - **Web:** Cloudflare Workers + R2, with an explicit deployment name and bucket you own.
 - **Generation:** an isolated **private** repository and GitHub-hosted scheduled runner. Copy a reviewed source commit there; do not automatically execute public pull requests or the moving public branch with credentials.
 - **Credentials:** OpenAI API key and a random publisher token exist only in your private secret store. The web Worker stores only the publisher token's SHA-256 hash. No key belongs in the browser.
-- **Budget:** the local API ledger has a $2.40/day ceiling, leaving a planning allowance of $0.60/day for hosting/runner costs. This is not a provider billing cap; pricing, quotas and media traffic must be monitored separately.
+- **Budget:** the local API ledger has a $5.00/day ceiling, entirely for API calls. Hosting/runner costs are separate. This is not a provider billing cap; pricing, quotas and media traffic must be monitored separately.
 
 This public repository has **no production deployment, scheduled generation, production secrets, editorial audit archives, or real news/media dataset**. Forking it does not grant access to anyone else's OpenAI account or deployment.
 
