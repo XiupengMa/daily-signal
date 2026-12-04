@@ -1,9 +1,12 @@
 """Recover independently checked bilingual chapters from incomplete edition drafts."""
 import json
-from .core import LANGUAGES, digest, save, units
-from .editor import Candidate, Chapter, Draft, NoEligibleDraft, Review, findings, language_issue
+from typing import Literal
+from .core import BudgetExceeded, LANGUAGES, digest, save, units
+from .editor import Candidate, Chapter, Claim, Draft, NoEligibleDraft, Review, Strict, claim_supported, findings, language_issue
 
 MAX_CHAPTER_REPAIRS = 2
+MAX_FINAL_REPAIR_ROUNDS = 4
+MAX_REPAIRS_PER_FINDING = 2
 SCORES = ('accuracy', 'fidelity', 'fluency', 'coverage', 'terminology')
 
 
@@ -16,7 +19,7 @@ def material_issues(chapter, story, language):
     if len(chapter.claims) < 3:
         return ['Provide at least three supported claims.']
     return [f'Replace the evidence for {c.claim!r} with an exact supporting span.'
-            for c in chapter.claims if c.source_id != story['id'] or not c.quote.strip() or c.quote not in story['text']]
+            for c in chapter.claims if not claim_supported(c, story)]
 
 
 def read_seed(folder, language, stories):
@@ -34,11 +37,64 @@ def read_seed(folder, language, stories):
     return {c.source_id:c for c in best.draft.chapters} if best else {}
 
 
+class PassageEdit(Strict):
+    field: Literal['title','summary','script']
+    before: str
+    after: str
+
+
+class ClaimEdit(Strict):
+    index: int
+    replacements: list[Claim]
+
+
+class ChapterEdits(Strict):
+    passages: list[PassageEdit]
+    claims: list[ClaimEdit]
+
+
+def apply_chapter_edits(chapter, edits):
+    """Apply all edits against the same source version, or reject the patch as a whole."""
+    revised = chapter.model_copy(deep=True)
+    for field in ('title', 'summary', 'script'):
+        original = getattr(chapter, field)
+        spans = []
+        for edit in edits.passages:
+            if edit.field != field:
+                continue
+            if not edit.before or original.count(edit.before) != 1:
+                return None
+            start = original.index(edit.before)
+            spans.append((start, start+len(edit.before), edit.after))
+        end = len(original)
+        text = original
+        for start, stop, after in sorted(spans, reverse=True):
+            if stop > end:
+                return None
+            text = text[:start]+after+text[stop:]
+            end = start
+        setattr(revised, field, text)
+    indices = [c.index for c in edits.claims]
+    if len(set(indices)) != len(indices) or any(i < 0 or i >= len(chapter.claims) for i in indices):
+        return None
+    for edit in sorted(edits.claims, key=lambda item:item.index, reverse=True):
+        revised.claims[edit.index:edit.index+1] = edit.replacements
+    return revised if revised != chapter else None
+
+
 def check_chapter(editor, story, seed, day, language, target, folder, feedback=()):
     output_language = '简体中文。标题、摘要和正文必须直接根据原文用自然的普通话撰写。仅证据引文保留原文。' if language=='zh' else 'English. Write the title, summary and narration in English.'
-    identity = digest(['chapter-v2', story, day, language, target, seed.model_dump() if seed else None, list(feedback)])
-    path = folder / f'chapter-{identity}.json'
+    inputs = [story, day, language, target, seed.model_dump() if seed else None, list(feedback)]
+    path = folder / ('chapter-' + digest(['chapter-v3', *inputs]) + '.json')
     saved = json.loads(path.read_text()) if path.exists() else {}
+    if not saved:
+        previous = folder / ('chapter-' + digest(['chapter-v2', *inputs]) + '.json')
+        if previous.exists():
+            old = json.loads(previous.read_text())
+            if old.get('status') == 'approved':
+                old_chapter = Chapter.model_validate(old['chapter'])
+                if not material_issues(old_chapter, story, language):
+                    saved = old
     if saved.get('status') == 'omitted':
         return None
     if saved.get('status') == 'approved':
@@ -51,13 +107,28 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
     issues = saved.get('issues', list(feedback))
     first = saved.get('next', 0)
     for revision in range(first, MAX_CHAPTER_REPAIRS + 1):
-        if chapter is None or revision or feedback:
+        if feedback and chapter is not None:
+            edits = editor.ask(f'{language}-chapter-patch-{story["id"]}-{revision}',
+                f'Correct the listed findings in the supplied {output_language} chapter. Return the smallest '
+                'necessary edits. For a private evidence issue, split a compound claim into separately supported '
+                'claims with exact quotes. If a community reaction has no supporting comment, remove the reaction and its private claim. Preserve supported public prose. If a public assertion goes beyond '
+                'the reporting, narrow it in each affected field or remove it. Identify each changed passage '
+                'by an exact unique substring of the original field; indexed claim replacements use zero-based '
+                'positions in the original list. Keep at least three source-supported claims.',
+                {'day':day,'source':story,'chapter':chapter.model_dump(),'issues':issues}, ChapterEdits,3500)
+            patched = apply_chapter_edits(chapter, edits)
+            if patched is None:
+                issues = [*issues, 'The previous patch was empty, overlapping or did not match. Copy exact original spans and claim indices.']
+                save(path, {'status':'editing','next':revision+1,'chapter':chapter.model_dump(),'issues':issues})
+                continue
+            chapter = patched
+        elif chapter is None or revision:
             chapter = editor.ask(f'{language}-chapter-edit-{story["id"]}-{revision}',
                 f'Edit this one chapter directly from the original reporting. Output language: {output_language} Preserve correct public '
                 f'passages and fix each listed issue in all fields. Aim for {target} spoken units. Explain what '
                 'was newly disclosed, attribution and why it matters. Never infer a year from a month or reverse '
                 'actor and recipient. Omit an ambiguous claim. Paraphrase naturally. Include 3-6 supported claims '
-                'with exact original-language excerpts. Mention community reactions only from sampled comments.',
+                'with exact original-language excerpts. Article facts cite the article ID; a reported reaction must cite the specific sampled comment as <article-id>:hn:<comment-id>. Omit unsupported optional reactions from all fields.',
                 {'day':day,'source':story,'chapter':chapter.model_dump() if chapter else None,'issues':issues}, Chapter, 5000)
         issues = material_issues(chapter, story, language)
         if issues and all(issue.startswith('Replace the evidence') for issue in issues):
@@ -69,6 +140,7 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
         if not issues:
             review = editor.ask(f'{language}-chapter-check-{story["id"]}-{revision}',
                 'Evaluate this chapter against its original source, without reference to any other review. '
+                'Verify reported facts against the article and attributed HN reactions against the cited sampled comments. '
                 'Read the headline, summary, spoken text and claim evidence. Verify publication versus event dates, '
                 'actor and recipient, direction, quantities, technical terminology and attributed opinion. '
                 'Report consequential unsupported claims as critical errors with the specific phrase and correction. '
@@ -101,87 +173,85 @@ def assemble(checked, language, day, *, simple=False):
     return draft,review
 
 
+MAX_EDITION_STORIES = 5
+
+
+def verify_story(editor, story, seed, day, language, target, folder):
+    """Freeze a chapter only after both its editorial and independent factual checks."""
+    result = check_chapter(editor, story, seed, day, language, target, folder)
+    counts = {}
+    for attempt in range(MAX_FINAL_REPAIR_ROUNDS + 1):
+        if result is None:
+            return None
+        chapter, review = result
+        draft, _ = assemble([result], language, day)
+        cache = folder / ('assembly-' + digest([day, language, draft.model_dump()])[:24])
+        cache.mkdir(exist_ok=True)
+        # These are the exact chapter title, summary, narration and takeaway used in the release.
+        # Source-independent bookends are built deterministically when the edition is assembled.
+        errors = editor.fact_errors(Candidate(1, draft, review, []), [story], day, language, cache)
+        if not errors:
+            return result
+        keys = {' '.join(error.casefold().split()) for error in errors}
+        if attempt == MAX_FINAL_REPAIR_ROUNDS or any(counts.get(k, 0) >= MAX_REPAIRS_PER_FINDING for k in keys):
+            return None
+        for key in keys:
+            counts[key] = counts.get(key, 0) + 1
+        result = check_chapter(editor, story, chapter, day, language, target, folder, feedback=errors)
+    return None
+
+
 def edit_edition(editor, stories, day, folder):
-    drafts, reviews = {}, {}
-    for language in LANGUAGES:
-        try:
-            drafts[language],reviews[language] = editor.write(stories,day,language,folder,recover_chapters=True)
-        except NoEligibleDraft:
-            break
-    else:
-        return stories,drafts,reviews
-
-    complete = set(drafts)
+    """Process the ranked shortlist until enough verified bilingual stories are ready."""
     seeds = {lang:read_seed(folder,lang,stories) for lang in LANGUAGES}
-    checked = {lang:{} for lang in LANGUAGES}
-    retained = []
+    retained, omitted = [], []
+    checked = {lang:[] for lang in LANGUAGES}
+    planned = min(len(stories), MAX_EDITION_STORIES)
     for story in stories:
-        sid = story['id']
-        for lang in LANGUAGES:
-            target = (4550 if lang=='zh' else 2550)//len(stories) if len(stories)>=4 else (650 if lang=='zh' else 350)
-            if lang in complete:
-                result = (next(c for c in drafts[lang].chapters if c.source_id==sid), reviews[lang])
-            else:
-                result = check_chapter(editor,story,seeds[lang].get(sid),day,lang,target,folder)
-            if result is None:
-                break
-            checked[lang][sid] = result
-        else:
-            retained.append(story)
-
-    # An additional blind review checks the assembled edition. Only remove a story if
-    # a material issue is attributable to that chapter, in either language.
-    repaired = set()
-    while retained:
-        drop = set()
-        changed = False
-        for lang in LANGUAGES:
-            if lang in complete and retained == stories:
-                continue
-            pairs = [checked[lang][s['id']] for s in retained]
-            cache = folder / ('assembly-'+digest([day,lang,[s['id'] for s in retained]])[:24])
-            cache.mkdir(exist_ok=True)
-            for simple in (False, True):
-                draft,review = assemble(pairs,lang,day,simple=simple)
-                size = units(' '.join([draft.intro, *(c.script for c in draft.chapters),draft.closing]),lang)
-                if size > (5500 if lang=='zh' else 2850):
-                    drop.add(retained[-1]['id'])
+        pair = {}
+        try:
+            for lang in LANGUAGES:
+                target = (4550 if lang=='zh' else 2550)//planned if planned >= 4 else (650 if lang=='zh' else 350)
+                seed = seeds[lang].get(story['id'])
+                # Pre-cap editions allocated a smaller chapter budget across the full shortlist.
+                # Reuse a matching historical checkpoint without rewriting its approved text.
+                if len(stories) > planned:
+                    old_target = (4550 if lang=='zh' else 2550)//len(stories)
+                    values = [story,day,lang,old_target,seed.model_dump() if seed else None,[]]
+                    if any((folder / ('chapter-'+digest([version,*values])+'.json')).exists()
+                           for version in ('chapter-v2','chapter-v3')):
+                        target = old_target
+                result = verify_story(editor, story, seed, day, lang, target, folder)
+                if result is None:
                     break
-                errors = editor.fact_errors(Candidate(1+int(simple),draft,review,[]),retained,day,lang,cache)
-                chapter_errors = {}
-                for story in retained:
-                    sid = story['id']
-                    relevant = [error for error in errors if error.startswith(sid+':')]
-                    if relevant:
-                        chapter_errors[sid] = relevant
-                if chapter_errors:
-                    for story in retained:
-                        sid = story['id']
-                        if sid not in chapter_errors:
-                            continue
-                        if (lang,sid) in repaired:
-                            drop.add(sid)
-                            continue
-                        repaired.add((lang,sid))
-                        target = units(checked[lang][sid][0].script,lang)
-                        result = check_chapter(editor,story,checked[lang][sid][0],day,lang,target,folder,
-                                               feedback=chapter_errors[sid])
-                        if result is None:
-                            drop.add(sid)
-                        else:
-                            checked[lang][sid] = result
-                            changed = True
-                    break
-                if not errors:
-                    drafts[lang],reviews[lang] = draft,review
-                    break
-                if simple:
-                    raise NoEligibleDraft(f'{lang} assembled edition has an unresolved edition-level finding')
-        if changed and not drop:
+                pair[lang] = result
+        except BudgetExceeded:
+            if not retained:
+                raise
+            break
+        if len(pair) != len(LANGUAGES):
+            omitted.append(story['id'])
             continue
-        if not drop:
-            save(folder/'chapter-selection.json',{'retained':[s['id'] for s in retained],
-                 'omitted':[s['id'] for s in stories if s not in retained]})
-            return retained,drafts,reviews
-        retained = [s for s in retained if s['id'] not in drop]
-    raise NoEligibleDraft('No stories passed factual review in both languages')
+        # Respect the recording ceiling without displacing a higher-ranked accepted story.
+        fits = True
+        for lang in LANGUAGES:
+            candidate,_ = assemble(checked[lang] + [pair[lang]],lang,day)
+            total = units(' '.join([candidate.intro, *(c.script for c in candidate.chapters),candidate.closing]),lang)
+            if total > (5500 if lang=='zh' else 2850):
+                fits = False
+                break
+        if not fits:
+            omitted.append(story['id'])
+            continue
+        retained.append(story)
+        for lang in LANGUAGES:
+            checked[lang].append(pair[lang])
+        if len(retained) == MAX_EDITION_STORIES:
+            break
+    if not retained:
+        raise NoEligibleDraft('No stories passed factual review in both languages')
+    drafts, reviews = {}, {}
+    for lang in LANGUAGES:
+        drafts[lang], reviews[lang] = assemble(checked[lang],lang,day)
+    save(folder/'chapter-selection.json',{'retained':[s['id'] for s in retained],'omitted':omitted})
+    return retained,drafts,reviews

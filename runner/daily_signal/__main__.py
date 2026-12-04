@@ -17,6 +17,7 @@ from .publish import Publisher
 
 def main():
     p=argparse.ArgumentParser()
+    p.add_argument('--include-video', action='store_true', help='Also render captioned MP4s; daily delivery defaults to MP3 and transcript')
     p.add_argument('--collect-only',action='store_true')
     p.add_argument('--scheduled',action='store_true',help='Safe automatic catch-up; never resume an existing claim')
     p.add_argument('--retry-transient', action='store_true', help='Resume once inside the same workflow after a recorded transient failure')
@@ -81,12 +82,12 @@ def main():
         publisher.status(date,run_id,'rendering',budget.spent)
         media={};starts={}
         for lang in LANGUAGES:
-            media[lang],starts[lang]=render(date,lang,drafts[lang],stories,budget,folder,media_prefix,lambda message: publisher.status(date,run_id,'rendering',budget.spent,message), reduced=reduced)
-            print(lang+' audio/video passed validation',flush=True)
+            media[lang],starts[lang]=render(date,lang,drafts[lang],stories,budget,folder,media_prefix,lambda message: publisher.status(date,run_id,'rendering',budget.spent,message), reduced=reduced or not args.include_video, include_video=args.include_video)
+            print(lang+' media passed validation',flush=True)
         edition=make_edition(date,day,stories,drafts,reviews,media,starts,budget.spent,evidence['failures'])
         if reduced:
-            edition['coverageNotes'] += f' {selected_count-len(stories)} selected stories were omitted after bilingual review.'
-            edition['coverageNotesZh'] += f' 双语复核后，本期略去了{selected_count-len(stories)}篇候选报道。'
+            edition['coverageNotes'] += f' {selected_count-len(stories)} additional candidates were outside the final bilingual edition.'
+            edition['coverageNotesZh'] += f' 最终双语简报未收录{selected_count-len(stories)}篇候选报道。'
         save(folder/'edition.json',edition);publisher.publish(edition,folder)
         publisher.status(date,run_id,'published',budget.spent)
         print(json.dumps({'published':date,'apiUsd':round(budget.spent,4),'duration':{l:media[l]['duration'] for l in LANGUAGES}}))
@@ -123,8 +124,8 @@ def make_edition(date,day,stories,drafts,reviews,media,starts,cost,failures):
         note_en = f' The strongest eligible draft was used for {names_en}. Its review fell below the 90-point target on at least one dimension.'
         note_zh = f' {names_zh}稿采用通过来源核查且无严重问题的最佳版本，至少一项评审分数低于90分目标。'
     return {'date':date,'newsDate':day,'timezone':'America/Los_Angeles','title':en.title,'titleZh':zh.title,'description':en.description,'descriptionZh':zh.description,'items':items,'takeaways':en.takeaways,'takeawaysZh':zh.takeaways,
-      'coverageNotes':f'Original sources independently summarized in both languages. Ranking: 70% editorial significance, 30% log-scaled HN engagement. HN comments are a small non-representative sample. {len(failures)} source fetches were unavailable. AI-generated narration; chapter captions are synchronized by rendered audio samples.'+note_en,
-      'coverageNotesZh':f'两种语言分别依据原始报道撰写。排序：新闻重要性占 70%，经对数处理的 HN 参与度占 30%。社区反应来自少量评论抽样，不代表全体意见。{len(failures)} 个来源未能获取。语音由 AI 合成；章节和字幕按实际音频采样时间同步。'+note_zh,
+      'coverageNotes':f'Original sources independently summarized in both languages. Ranking: 70% editorial significance, 30% log-scaled HN engagement. HN comments are a small non-representative sample. {len(failures)} source fetches were unavailable. AI-generated narration; chapter timestamps follow the rendered audio.'+note_en,
+      'coverageNotesZh':f'两种语言分别依据原始报道撰写。排序：新闻重要性占 70%，经对数处理的 HN 参与度占 30%。社区反应来自少量评论抽样，不代表全体意见。{len(failures)} 个来源未能获取。语音由 AI 合成；章节时间戳按实际录音同步。'+note_zh,
       'media':media,'narration':{l:'\n\n'.join(c['script'][l] for c in chapters) for l in LANGUAGES},'chapters':chapters,
       'quality':{'policy':'source-first-v1','threshold':90,'maxDrafts':MAX_DRAFTS,'scores':{l:{k:v for k,v in reviews[l].model_dump().items() if isinstance(v,int)} for l in LANGUAGES},'apiUsd':round(cost,6)},'updatedAt':dt.datetime.now(dt.timezone.utc).isoformat()}
 

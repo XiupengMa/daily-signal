@@ -31,7 +31,7 @@ class ChapterRecoveryTests(unittest.TestCase):
     def test_common_story_set_bookends_and_final_review(self):
         en,_=assemble([(chapter(s['id']),self.review) for s in self.stories],'en','2026-01-02')
         self.editor.write.side_effect=[(en,self.review),NoEligibleDraft()]
-        self.editor.fact_errors.side_effect=[[],['three: material contradiction','Duplicated in takeaway'],[],[]]
+        self.editor.fact_errors.side_effect=lambda candidate,stories,day,lang,folder: ['three: material contradiction'] if stories[0]['id']=='three' and lang=='zh' else []
         def verify(editor,story,*args,**kwargs):
             return None if story['id']=='two' or kwargs.get('feedback') else (chapter(story['id']),self.review)
         with patch('daily_signal.chapters.check_chapter',side_effect=verify):
@@ -60,6 +60,21 @@ class ChapterRecoveryTests(unittest.TestCase):
         c.script = '这是一篇根据原始报道撰写的中文科技新闻。' * 12
         self.assertFalse(material_issues(c,self.stories[0],'zh'))
 
+    def test_two_approved_languages_required_and_ranked_reserves_fill_five_slots(self):
+        candidates = [{'id':str(i),'text':'alpha beta gamma'} for i in range(8)]
+        def verify(editor,story,seed,day,lang,target,folder):
+            if story['id']=='1' and lang=='zh':
+                return None
+            return chapter(story['id']),self.review
+        with patch('daily_signal.chapters.verify_story',side_effect=verify) as check:
+            stories,drafts,_ = edit_edition(self.editor,candidates,'2026-01-02',self.folder)
+        ids = ['0','2','3','4','5']
+        self.assertEqual([s['id'] for s in stories],ids)
+        for draft in drafts.values():
+            self.assertEqual([c.source_id for c in draft.chapters],ids)
+        self.assertEqual(check.call_count,12)
+        self.editor.write.assert_not_called()
+
     def test_zero_surviving_stories_fails_closed(self):
         self.editor.write.side_effect=NoEligibleDraft()
         with patch('daily_signal.chapters.check_chapter',return_value=None):
@@ -69,6 +84,6 @@ class ChapterRecoveryTests(unittest.TestCase):
     def test_unresolved_edition_finding_cannot_approve_draft(self):
         self.editor.write.side_effect=NoEligibleDraft()
         self.editor.fact_errors.return_value=['Unsupported edition title']
-        with patch('daily_signal.chapters.check_chapter',side_effect=lambda e,s,*args:(chapter(s['id']),self.review)):
-            with self.assertRaisesRegex(NoEligibleDraft,'edition-level'):
+        with patch('daily_signal.chapters.check_chapter',side_effect=lambda e,s,*args,**kwargs:(chapter(s['id']),self.review)):
+            with self.assertRaisesRegex(NoEligibleDraft,'No stories'):
                 edit_edition(self.editor,self.stories,'2026-01-02',self.folder)

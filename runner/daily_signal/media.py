@@ -172,11 +172,16 @@ def cached_speech(text, lang, budget, dest, index, voice_profile=None):
     return pcm, spoken, similarity
 
 
-def reuse_completed(folder, lang, sections, media_prefix, voice_profile=None, minimum_duration=MIN_DURATION_SECONDS):
-    """Validate saved complete recordings against the approved scripts before reuse."""
+def track_duration(mp3):
+    command(['ffmpeg', '-v', 'error', '-xerror', '-i', str(mp3), '-map', '0:a:0', '-f', 'null', '-'])
+    return probe(mp3)
+
+
+def reuse_completed(folder, lang, sections, voice_profile, minimum_duration):
+    """Validate the MP3 and its transcript and chapter boundaries independently of video."""
     timing_path = folder / lang / 'timings.json'
-    paths = {ext: folder / f'{lang}.{ext}' for ext in ('mp3', 'mp4', 'jpg')}
-    if not timing_path.exists() or not all(p.is_file() for p in paths.values()):
+    mp3 = folder / f'{lang}.mp3'
+    if not timing_path.is_file() or not mp3.is_file():
         return None
     saved = json.loads(timing_path.read_text())
     expected = [(text, s['title'], s['source'], i + 1) for i, s in enumerate(sections)
@@ -184,26 +189,26 @@ def reuse_completed(folder, lang, sections, media_prefix, voice_profile=None, mi
     actual = [(c['text'], c['title'], c['source'], c['chapter']) for c in saved['cues']]
     if not saved.get('voiceProfile') or expected != actual or effective_profile(lang, saved['voiceProfile']) != effective_profile(lang, voice_profile):
         return None
-    if set(saved['starts']) != {s['id'] for s in sections}:
-        raise RuntimeError('Saved recording has an invalid chapter map')
+    expected_hash = saved.get('fileHashes', {}).get('mp3')
+    if not expected_hash:
+        return None
+    if expected_hash != hashlib.sha256(mp3.read_bytes()).hexdigest():
+        raise RuntimeError('Saved audio hash mismatch')
     previous_end = 0
+    starts = {}
     for cue in saved['cues']:
         similarity = difflib.SequenceMatcher(None, normalize(cue['text']), normalize(cue['spoken']), autojunk=False).ratio()
         if similarity < .96 or abs(cue['start'] - previous_end) > .05 or cue['end'] <= cue['start']:
             raise RuntimeError('Saved recording failed transcript/timing validation')
+        starts.setdefault(sections[cue['chapter']-1]['id'], cue['start'])
         previous_end = cue['end']
-    duration = probe(paths['mp3'])
+    if list(starts) != [s['id'] for s in sections] or starts != saved['starts']:
+        raise RuntimeError('Saved recording has an invalid chapter map')
+    duration = track_duration(mp3)
     if not minimum_duration <= duration <= MAX_DURATION_SECONDS or abs(duration - saved['duration']) > .6 or abs(previous_end - duration) > .6:
         raise RuntimeError('Saved recording failed duration validation')
-    if abs(probe(paths['mp4']) - duration) > .6 or paths['mp4'].stat().st_size > 100 * 1024 * 1024:
-        raise RuntimeError('Saved video failed validation')
-    for ext, expected_hash in saved.get('fileHashes', {}).items():
-        if ext not in paths or hashlib.sha256(paths[ext].read_bytes()).hexdigest() != expected_hash:
-            raise RuntimeError('Saved media hash mismatch')
-    with Image.open(paths['jpg']) as poster: poster.verify()
-    command(['ffmpeg', '-v', 'error', '-i', str(paths['mp4']), '-f', 'null', '-'])
-    return {'audio': f'{media_prefix}/{lang}.mp3', 'video': f'{media_prefix}/{lang}.mp4',
-            'poster': f'{media_prefix}/{lang}.jpg', 'duration': duration}, saved['starts']
+    return saved
+
 
 def command(args):
     subprocess.run(args,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
@@ -240,36 +245,46 @@ def frame(path,date,lang,title,source,caption,index,total):
     d.text((998,660),'AI 语音 / AI voice',font=font(18),fill='#a7b2bf')
     im.save(path,quality=87)
 
-def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None,voice_profile=None, *, reduced=False):
+def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None,voice_profile=None, *, reduced=False, include_video=False):
     minimum = 1 if reduced or len(stories) < 4 else MIN_DURATION_SECONDS
     alternate = {'en': 'en-US-GuyNeural', 'zh': 'zh-CN-YunxiNeural'}[lang]
     marker = folder / lang / 'fallback-voice.json'
     if voice_profile is not None:
-        return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, minimum=minimum)
+        return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, minimum=minimum, include_video=include_video)
     if not marker.exists():
         try:
-            return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, None, minimum=minimum)
+            return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, None, minimum=minimum, include_video=include_video)
         except EdgeUnavailable:
             save(marker, {'voice': alternate})
             print(f'{lang} primary voice unavailable; retrying entire track with {alternate}', flush=True)
     if json.loads(marker.read_text()) != {'voice': alternate}:
         raise RuntimeError('Unknown saved fallback voice')
-    return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, {'voice': alternate}, minimum=minimum)
+    return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, {'voice': alternate}, minimum=minimum, include_video=include_video)
 
 
-def render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, *, minimum=MIN_DURATION_SECONDS):
+def render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, *, minimum=MIN_DURATION_SECONDS, include_video=False):
     media_prefix=media_prefix or date
     sections=[{'id':'intro','title':'开场' if lang=='zh' else 'Introduction','script':draft.intro,'source':'Daily Signal'}]
     byid={s['id']:s for s in stories}
     sections += [{'id':c.source_id,'title':c.title,'script':c.script,'source':byid[c.source_id]['url'].split('/')[2]} for c in draft.chapters]
     sections += [{'id':'closing','title':'总结' if lang=='zh' else 'Takeaways','script':draft.closing,'source':'Daily Signal'}]
-    minimum_duration = minimum
-    reused=reuse_completed(folder,lang,sections,media_prefix,voice_profile,minimum_duration)
-    if reused:
-        print(lang+' restored complete audio/video; no paid speech calls',flush=True)
-        return reused
+    timing = reuse_completed(folder,lang,sections,voice_profile,minimum)
+    if timing is None:
+        timing = render_audio(lang, sections, budget, folder, progress, voice_profile, minimum)
+    else:
+        print(lang+' restored verified audio and chapter timings',flush=True)
+    track = {'audio':f'{media_prefix}/{lang}.mp3','duration':timing['duration']}
+    if include_video:
+        render_video(date, lang, folder, timing, len(sections))
+        track.update(video=f'{media_prefix}/{lang}.mp4', poster=f'{media_prefix}/{lang}.jpg')
+    return track, timing['starts']
+
+
+def render_audio(lang, sections, budget, folder, progress, voice_profile, minimum_duration):
     dest=folder/lang;dest.mkdir(parents=True,exist_ok=True);all_audio=bytearray();cues=[];starts={}
     for section_index,section in enumerate(sections):
+        if not section['script'].strip():
+            raise RuntimeError('Approved narration contains an empty chapter')
         starts[section['id']]=len(all_audio)/(RATE*2)
         for text in chunks(section['script'],160 if lang=='zh' else 260):
             pcm,spoken,similarity=cached_speech(text,lang,budget,dest,len(cues),voice_profile)
@@ -290,22 +305,43 @@ def render_track(date, lang, draft, stories, budget, folder, media_prefix, progr
     if not .92<=tempo<=1.08: raise RuntimeError(f'{lang} recording is {raw_duration:.1f}s; outside duration/pacing gate')
     wav=dest/'full.wav';write_wav(wav,all_audio)
     mp3=folder/f'{lang}.mp3'
-    command(['ffmpeg','-y','-v','error','-i',str(wav),'-af',f'atempo={tempo}', '-c:a','libmp3lame','-b:a','96k',str(mp3)])
-    duration=probe(mp3)
+    pending=dest/'pending.mp3'
+    command(['ffmpeg','-y','-v','error','-i',str(wav),'-af',f'atempo={tempo}', '-c:a','libmp3lame','-b:a','96k',str(pending)])
+    duration=track_duration(pending)
     if not minimum_duration <= duration <= MAX_DURATION_SECONDS:
         raise RuntimeError('Final audio duration outside edition bounds')
     starts={k:v/tempo for k,v in starts.items()}
     for c in cues:c['start']/=tempo;c['end']/=tempo
+    if abs(cues[-1]['end'] - duration) > .6:
+        raise RuntimeError('Final audio duration differs from transcript timings')
+    pending.replace(mp3)
+    timing = {'duration':duration,'starts':starts,'tempo':tempo,'voiceProfile':effective_profile(lang,voice_profile),
+              'cues':cues,'fileHashes':{'mp3':hashlib.sha256(mp3.read_bytes()).hexdigest()}}
+    save(dest/'timings.json',timing)
+    return timing
+
+
+def render_video(date, lang, folder, timing, chapter_count):
+    dest = folder/lang
+    mp3 = folder/f'{lang}.mp3'
+    video = folder/f'{lang}.mp4'
+    poster = folder/f'{lang}.jpg'
+    duration = timing['duration']
+    hashes = timing['fileHashes']
+    if all(path.is_file() and hashes.get(ext) == hashlib.sha256(path.read_bytes()).hexdigest()
+           for ext,path in [('mp4',video),('jpg',poster)]):
+        return
     concat=[]
-    for i,c in enumerate(cues):
-        path=dest/f'frame-{i:04d}.jpg';frame(path,date,lang,c['title'],c['source'],c['text'],c['chapter'],len(sections))
+    for i,c in enumerate(timing['cues']):
+        path=dest/f'frame-{i:04d}.jpg';frame(path,date,lang,c['title'],c['source'],c['text'],c['chapter'],chapter_count)
         concat += [f"file '{path.resolve()}'",f"duration {c['end']-c['start']:.6f}"]
     concat.append(f"file '{path.resolve()}'");(dest/'frames.txt').write_text('\n'.join(concat)+'\n')
-    (folder/f'{lang}.jpg').write_bytes((dest/'frame-0000.jpg').read_bytes())
+    poster.write_bytes((dest/'frame-0000.jpg').read_bytes())
     # Captions are actually burned into frames, with exact per-chunk audio boundaries.
-    video=folder/f'{lang}.mp4'
     command(['ffmpeg','-y','-v','error','-f','concat','-safe','0','-i',str(dest/'frames.txt'),'-i',str(mp3),'-c:v','libx264','-threads','2','-preset','veryfast','-crf','28','-pix_fmt','yuv420p','-r','2','-c:a','aac','-b:a','96k','-t',str(duration),'-movflags','+faststart',str(video)])
     command(['ffmpeg','-v','error','-i',str(video),'-f','null','-'])
     if abs(probe(video)-duration)>.6 or video.stat().st_size>100*1024*1024: raise RuntimeError('Video verification failed')
-    save(dest/'timings.json',{'duration':duration,'starts':starts,'tempo':tempo,'voiceProfile':effective_profile(lang, voice_profile),'cues':cues,'fileHashes':{ext:hashlib.sha256((folder/f'{lang}.{ext}').read_bytes()).hexdigest() for ext in ('mp3','mp4','jpg')}})
-    return {'audio':f'{media_prefix}/{lang}.mp3','video':f'{media_prefix}/{lang}.mp4','poster':f'{media_prefix}/{lang}.jpg','duration':duration},starts
+    with Image.open(poster) as image:
+        image.verify()
+    hashes.update(mp4=hashlib.sha256(video.read_bytes()).hexdigest(),jpg=hashlib.sha256(poster.read_bytes()).hexdigest())
+    save(dest/'timings.json',timing)
