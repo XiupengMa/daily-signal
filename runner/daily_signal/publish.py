@@ -45,8 +45,11 @@ def validate_delivery(edition, folder, uploaded):
             saved = json.loads((folder/lang/'timings.json').read_text())
             expected = [(i, text) for i, script in enumerate(scripts, 1)
                         for text in chunks(script, 160 if lang == 'zh' else 260)]
-            actual = [(cue['chapter'],cue['text']) for cue in saved['cues']]
-            if (actual != expected or starts != saved['starts']
+            cues = saved['cues']
+            actual = [(cue['chapter'],cue['text']) for cue in cues]
+            first_cues = [cue['start'] for i,cue in enumerate(cues)
+                          if i == 0 or cues[i-1]['chapter'] != cue['chapter']]
+            if (actual != expected or first_cues != times or starts != saved['starts']
                     or not math.isclose(saved['duration'], duration, abs_tol=.6)):
                 raise RuntimeError(f'{lang} transcript or chapter timings differ from the rendered recording')
             hashes[lang] = saved['fileHashes']['mp3']

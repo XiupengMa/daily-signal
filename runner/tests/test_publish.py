@@ -109,7 +109,7 @@ class DeliveryCase:
                     (self.folder/f'{lang}.{ext}').write_bytes(data)
             (self.folder/lang).mkdir()
             timings = {'starts':{c['id']:c['start'][lang] for c in chapters}, 'duration':30,
-                       'cues':[{'chapter':i,'text':c['script'][lang]} for i,c in enumerate(chapters,1)],
+                       'cues':[{'chapter':i,'text':c['script'][lang],'start':c['start'][lang]} for i,c in enumerate(chapters,1)],
                        'fileHashes':{'mp3':hashlib.sha256(data).hexdigest()}}
             (self.folder/lang/'timings.json').write_text(json.dumps(timings))
         self.edition = {'date':'2026-12-02','media':media,'chapters':chapters,'items':[{'id':'sample'}],
