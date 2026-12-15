@@ -3,6 +3,7 @@ import concurrent.futures
 import datetime as dt
 import ipaddress
 import socket
+import time
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
 import feedparser
@@ -39,10 +40,42 @@ def safe_url(url):
         if not ipaddress.ip_address(info[4][0]).is_global: raise ValueError('Non-public source address')
     return url
 
+class SourceUnavailable(TimeoutError):
+    """The source could not be reached within the discovery retry allowance."""
+
+
+def read_source(reader, *args):
+    """Retry idempotent public reads once. Leave long backoffs for a later run."""
+    for attempt in range(2):
+        delay = 1
+        try:
+            return reader(*args)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (408, 429, 500, 502, 503, 504):
+                raise
+            retry = exc.response.headers.get('Retry-After', '1')
+            if not retry.isdigit() or int(retry) > 5:
+                raise SourceUnavailable('Source requested a later retry') from exc
+            delay = max(1, int(retry))
+        except (socket.gaierror, httpx.TransportError, TimeoutError):
+            pass
+        if attempt:
+            raise SourceUnavailable('Source unavailable after retry')
+        time.sleep(delay)
+
+
+def read_json(url):
+    return httpx.get(url, timeout=10).raise_for_status().json()
+
+
 def fetch(url, limit=2_000_000):
+    return read_source(fetch_once, url, limit)
+
+
+def fetch_once(url, limit):
     for _ in range(5):
         safe_url(url)
-        with httpx.stream('GET',url,headers=HEADERS,timeout=25,follow_redirects=False) as r:
+        with httpx.stream('GET',url,headers=HEADERS,timeout=15,follow_redirects=False) as r:
             if r.is_redirect:
                 url=urljoin(url,r.headers['location']); continue
             r.raise_for_status(); data=bytearray()
@@ -79,12 +112,21 @@ def collect(day):
     for page in range(4):
         url=f'https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>={int(start.timestamp())},created_at_i<{int(end.timestamp())}&hitsPerPage=100&page={page}'
         try:
-            data=httpx.get(url,timeout=30).raise_for_status().json()
+            data=read_source(read_json, url)
             for h in data['hits']:
-                if not (h.get('url') or '').startswith('https://'): continue
-                add({'title':h['title'],'url':h['url'],'publisher':'HN-linked source','publishedAt':None,'hnPostedAt':h['created_at'],'hnId':h['objectID'],'points':h.get('points') or 0,'comments':h.get('num_comments') or 0})
+                if not isinstance(h, dict) or not str(h.get('url')).startswith('https://'):
+                    continue
+                if not str(h.get('objectID')).isdigit():
+                    continue
+                try:
+                    add({'title':h.get('title') or '', 'url':h['url'], 'publisher':'HN-linked source',
+                         'publishedAt':None, 'hnPostedAt':h.get('created_at'), 'hnId':str(h['objectID']),
+                         'points':int(h.get('points') or 0), 'comments':int(h.get('num_comments') or 0)})
+                except (ValueError, TypeError):
+                    continue
             if page+1>=data['nbPages']: break
-        except Exception as e: failures.append({'source':'HN','error':type(e).__name__});break
+        except Exception as e:
+            failures.append({'source':'HN','page':page,'error':type(e).__name__})
     for name,url in FEEDS.items():
         try:
             raw,_=fetch(url); feed=feedparser.parse(raw)
@@ -104,18 +146,35 @@ def collect(day):
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool: articles=list(pool.map(article,selected))
     usable=[{**c,'id':f's{i+1}'} for i,c in enumerate(articles) if c['text']]
     failures.extend({'source':c['url'],'error':c['error']} for c in articles if not c['text'])
-    if not usable: raise RuntimeError('No usable original articles for this edition')
+    if not usable:
+        if any(item['error'] == 'SourceUnavailable' for item in failures):
+            raise SourceUnavailable('Discovery interrupted before any original article was available')
+        raise RuntimeError('No usable original articles for this edition')
     return {'newsDate':day,'articles':usable,'failures':failures,'collectedAt':dt.datetime.now(dt.timezone.utc).isoformat()}
+
+def read_comment(cid):
+    if not str(cid).isdigit():
+        return None
+    try:
+        comment = read_source(read_json, f'https://hacker-news.firebaseio.com/v0/item/{cid}.json')
+        if (isinstance(comment, dict) and not comment.get('deleted') and not comment.get('dead')
+                and isinstance(comment.get('text'), str)):
+            text = comment_text(comment['text'])[:1800]
+            if text:
+                return {'id':cid, 'text':text}
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        pass
+    return None
+
 
 def discussion(story):
     if not story.get('hnId'): return {'sample':[], 'sampleSize':0,'note':'No matched HN thread'}
     try:
-        root=httpx.get('https://hacker-news.firebaseio.com/v0/item/'+story['hnId']+'.json',timeout=20).raise_for_status().json()
-        sample=[]
-        for cid in (root.get('kids') or [])[:8]:
-            c=httpx.get(f'https://hacker-news.firebaseio.com/v0/item/{cid}.json',timeout=15).raise_for_status().json()
-            if c and not c.get('deleted') and not c.get('dead') and c.get('text'):
-                text=comment_text(c['text'])[:1800]
-                if text:sample.append({'id':cid,'text':text})
-        return {'sample':sample,'sampleSize':len(sample),'points':root.get('score',0),'comments':root.get('descendants',0),'observedAt':dt.datetime.now(dt.timezone.utc).isoformat(),'note':'Small top-level sample, not a representative community poll'}
-    except Exception as e: return {'sample':[],'sampleSize':0,'note':'Discussion unavailable: '+type(e).__name__}
+        root = read_source(read_json, 'https://hacker-news.firebaseio.com/v0/item/'+story['hnId']+'.json')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            sample = [item for item in pool.map(read_comment, (root.get('kids') or [])[:8]) if item]
+        return {'sample':sample, 'sampleSize':len(sample), 'points':int(root.get('score',0)),
+                'comments':int(root.get('descendants',0)), 'observedAt':dt.datetime.now(dt.timezone.utc).isoformat(),
+                'note':'Small top-level sample, not a representative community poll'}
+    except Exception as e:
+        return {'sample':[], 'sampleSize':0, 'note':'Discussion unavailable: '+type(e).__name__}

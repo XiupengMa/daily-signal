@@ -56,12 +56,22 @@ class AudioFirstTests(unittest.TestCase):
             (restored/'en.mp4').unlink()
             self.assertEqual(self.render(restored),(track,starts))
 
-    def test_recovery_rejects_changed_chapter_seek_offset(self):
+    def test_recovery_rebuilds_bad_timings_and_mp3_from_validated_chunks(self):
         with patch('daily_signal.media.verified_speech',side_effect=self.synthesize):
-            self.render(self.folder)
+            original = self.render(self.folder)
         path = self.folder/'en'/'timings.json'
         timing = json.loads(path.read_text())
         timing['starts']['s1'] += .01
         path.write_text(json.dumps(timing))
-        with self.assertRaisesRegex(RuntimeError,'chapter map'):
-            self.render(self.folder)
+        with patch('daily_signal.media.verified_speech', side_effect=AssertionError('unnecessary new speech')):
+            self.assertEqual(self.render(self.folder), original)
+            self.assertEqual(json.loads(path.read_text())['starts'], original[1])
+            (self.folder/'en.mp3').write_bytes(b'bad file')
+            self.assertEqual(self.render(self.folder), original)
+            self.assertGreater((self.folder/'en.mp3').stat().st_size, 100)
+
+    def test_validated_legacy_english_track_survives_default_voice_change(self):
+        with patch('daily_signal.media.verified_speech',side_effect=self.synthesize):
+            original = self.render(self.folder, voice_profile={'voice':'en-US-AndrewNeural'})
+        with patch('daily_signal.media.render_audio', side_effect=AssertionError('unnecessary new speech')):
+            self.assertEqual(self.render(self.folder), original)

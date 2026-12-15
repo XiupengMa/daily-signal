@@ -1,4 +1,5 @@
 """Authenticated data-only publication. No redirects with credentials; no secrets in logs."""
+import time
 import hashlib
 import json
 import math
@@ -7,7 +8,7 @@ import os
 import httpx
 from urllib.parse import urlsplit
 from .sources import safe_url
-from .core import LANGUAGES
+from .core import LANGUAGES, save
 from .media import chunks
 
 def publication_origin(value):
@@ -56,19 +57,108 @@ def validate_delivery(edition, folder, uploaded):
     return hashes
 
 
+CHECKPOINT = re.compile(r'(?:sources|selected|selection-audit|chapter-selection|chapter-[a-f0-9]{64}|assembly-[a-f0-9]{24}/(?:en|zh)-facts-1)\.json')
+TRANSIENT = {408, 429, 500, 502, 503, 504}
+
+
+def retry_io(operation):
+    """Retry idempotent I/O. Keep provider HTTP status available to the caller."""
+    for delay in (2, 6, None):
+        try:
+            return operation()
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            if delay is None:
+                raise
+            if isinstance(exc, httpx.HTTPStatusError):
+                if exc.response.status_code not in TRANSIENT:
+                    raise
+                wait = exc.response.headers.get('Retry-After', '')
+                if wait.isdecimal():
+                    if int(wait) > 90:
+                        raise
+                    delay = max(delay, int(wait))
+            time.sleep(delay)
+
+
 class Publisher:
+    durable = False
+    checkpoint_only = False
+    run_id = None
+    approved = 0
+    stage = 'starting'
+
     def __init__(self):
         self.client=httpx.Client(base_url=publication_origin(os.environ.get('BRIEFING_SITE_URL','')),headers={'Authorization':'Bearer '+os.environ['BRIEFING_PUBLISH_TOKEN']},timeout=180,follow_redirects=False,trust_env=False)
-    def get(self,path): return self.client.get(path)
-    def claim(self,date,run_id,resume_of=None):
-        r=self.client.post('/api/jobs',json={'date':date,'runId':run_id,**({'resumeOf':resume_of} if resume_of else {})})
-        if r.status_code==409: raise RuntimeError('This date already has a run; no duplicate paid generation allowed')
-        r.raise_for_status(); return r.json().get('priorApiUsd',0)
-    def status(self,date,run_id,state,cost=0,message=''):
-        self.client.patch('/api/jobs',json={'date':date,'runId':run_id,'state':state,'apiUsd':cost,'message':message[:240]}).raise_for_status()
+    def get(self, path):
+        def read():
+            response = self.client.get(path)
+            if response.status_code in TRANSIENT:
+                response.raise_for_status()
+            return response
+        return retry_io(read)
+
+    def claim(self, date, run_id, resume_of=None, *, automatic=False):
+        data = {'date':date, 'runId':run_id, 'durable':True, 'automatic':automatic}
+        if self.checkpoint_only:
+            data['checkpointOnly'] = True
+        if resume_of:
+            data['resumeOf'] = resume_of
+        self.run_id = run_id
+        try:
+            r = self.client.post('/api/jobs', json=data)
+            if r.status_code == 409:
+                raise RuntimeError('Date already claimed or recovery denied')
+            r.raise_for_status()
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            # Only continue if our exact claim was committed despite a lost response.
+            status = self.get('/api/jobs?date='+date).raise_for_status().json()
+            if (status.get('runId') != run_id or status.get('state') != 'generating'
+                    or status.get('resumeOf') != resume_of or not status.get('durable')):
+                raise
+            self.durable = True
+            self.checkpoint_only = self.checkpoint_only or bool(status.get('checkpointOnly'))
+            return status['apiUsd'] + status.get('pendingUsd', 0)
+        self.checkpoint_only = self.checkpoint_only or bool(r.json().get('checkpointOnly'))
+        self.durable = r.json().get('checkpointVersion') == 1
+        return r.json().get('priorApiUsd', 0)
+
+    def status(self, date, run_id, state, cost=0, message='', *, pending=0, retryable=False):
+        data = {'date':date, 'runId':run_id, 'state':state, 'apiUsd':cost,
+                'pendingUsd':pending, 'message':message[:240], 'stage':self.stage,
+                'approved':self.approved, 'retryable':retryable}
+        retry_io(lambda: self.client.patch('/api/jobs', json=data).raise_for_status())
+
+    def checkpoint(self, date, folder):
+        if not self.durable:
+            return
+        files = {}
+        for pattern in ('sources.json', 'selected.json', 'selection-audit.json',
+                        'chapter-*.json', 'assembly-*/*-facts-1.json'):
+            for path in folder.glob(pattern):
+                name = path.relative_to(folder).as_posix()
+                if path.is_file() and not path.is_symlink() and CHECKPOINT.fullmatch(name):
+                    files[name] = json.loads(path.read_text())
+        data = {'date':date, 'runId':self.run_id, 'files':files}
+        retry_io(lambda: self.client.put('/api/checkpoints', json=data).raise_for_status())
+
+    def restore_checkpoint(self, date, prior_run, folder, news_day):
+        response = self.get('/api/checkpoints?date='+date)
+        if response.status_code == 404:
+            return False
+        record = response.raise_for_status().json()
+        files = record['files']
+        if (record['date'] != date or record['runId'] != prior_run
+                or files['sources.json']['newsDate'] != news_day
+                or not all(CHECKPOINT.fullmatch(name) for name in files)):
+            raise RuntimeError('Invalid remote checkpoint')
+        for name, value in files.items():
+            save(folder/name, value)
+        return True
+
     def publish(self,edition,folder,languages=None):
         uploaded = set(LANGUAGES if languages is None else languages)
         hashes = validate_delivery(edition, folder, uploaded)
+        headers = {'X-Briefing-Run-Id':self.run_id} if self.run_id else {}
         expected = {}
         for lang in LANGUAGES:
             if lang not in uploaded:
@@ -81,12 +171,25 @@ class Publisher:
                 checksum = hashlib.sha256(data).hexdigest()
                 if kind == 'audio' and checksum != hashes[lang]:
                     raise RuntimeError(f'{lang} MP3 differs from the rendered recording')
-                r=self.client.put('/api/upload',params={'key':track[kind]},content=data,headers={'Content-Type':ctype})
-                r.raise_for_status()
+                if kind == 'audio' and self.durable:
+                    track.update(bytes=len(data), sha256=checksum)
+                upload_headers = {**headers, 'Content-Type':ctype, 'X-Briefing-SHA256':checksum}
+                r = retry_io(lambda: self.client.put('/api/upload', params={'key':track[kind]},
+                                                    content=data, headers=upload_headers).raise_for_status())
                 if r.json().get('size')!=len(data): raise RuntimeError('Media upload byte count mismatch')
                 expected[track[kind]] = (len(data), checksum)
         self.probe_media(edition, expected)
-        r=self.client.post('/api/update',json=edition);r.raise_for_status()
+        def commit():
+            try:
+                self.client.post('/api/update', json=edition, headers=headers).raise_for_status()
+            except (httpx.TransportError, httpx.HTTPStatusError):
+                current = self.get('/api/editions?date='+edition['date'])
+                if current.status_code == 200:
+                    if current.json() != edition:
+                        raise RuntimeError('Another edition was already committed')
+                    return
+                raise
+        retry_io(commit)
         saved=self.get('/api/editions?date='+edition['date']);saved.raise_for_status()
         if saved.json()!=edition: raise RuntimeError('Published metadata differs from source')
 
@@ -95,6 +198,8 @@ class Publisher:
         request.headers.pop('Authorization',None)
         response = self.client.send(request, stream=True, auth=None)
         try:
+            if response.status_code in TRANSIENT:
+                response.raise_for_status()
             match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range',''))
             if response.status_code != 206 or not match:
                 raise RuntimeError(f'{label} byte-range playback failed')
@@ -122,14 +227,22 @@ class Publisher:
                     continue
                 key = track[kind]
                 label = f'{lang} {kind}'
-                checksum = hashlib.sha256()
-                size = self._read_range(key,0,1023,label,checksum)
-                if expected is None or key not in expected:
-                    continue
-                original_size, original_hash = expected[key]
-                if size != original_size:
-                    raise RuntimeError(f'{label} size differs from uploaded media')
-                if size > 1024 and self._read_range(key,1024,size-1,label,checksum) != size:
-                    raise RuntimeError(f'{label} size changed during playback')
-                if checksum.hexdigest() != original_hash:
-                    raise RuntimeError(f'{label} content differs from uploaded media')
+                integrity = (expected or {}).get(key)
+                if not integrity and kind == 'audio' and track.get('sha256'):
+                    integrity = (track['bytes'], track['sha256'])
+
+                def probe():
+                    checksum = hashlib.sha256()
+                    size = self._read_range(key,0,1023,label,checksum)
+                    if size < 1024:
+                        raise RuntimeError(f'{label} returned too few bytes for playback')
+                    if not integrity:
+                        return
+                    original_size, original_hash = integrity
+                    if size != original_size:
+                        raise RuntimeError(f'{label} size differs from uploaded media')
+                    if size > 1024 and self._read_range(key,1024,size-1,label,checksum) != size:
+                        raise RuntimeError(f'{label} size changed during playback')
+                    if checksum.hexdigest() != original_hash:
+                        raise RuntimeError(f'{label} content differs from uploaded media')
+                retry_io(probe)

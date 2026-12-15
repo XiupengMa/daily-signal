@@ -1,8 +1,11 @@
 """Recover independently checked bilingual chapters from incomplete edition drafts."""
 import json
 from typing import Literal
+import httpx
 from .core import BudgetExceeded, LANGUAGES, digest, save, units
-from .editor import Candidate, Chapter, Claim, Draft, NoEligibleDraft, Review, Strict, claim_supported, findings, language_issue
+from .editor import (Candidate, Chapter, Claim, Draft, EditorialUnavailable, InvalidModelOutput,
+                     NoEligibleDraft, Review, Strict, claim_supported, findings, language_issue,
+                     passes, retryable_status)
 
 MAX_CHAPTER_REPAIRS = 2
 MAX_FINAL_REPAIR_ROUNDS = 4
@@ -82,7 +85,7 @@ def apply_chapter_edits(chapter, edits):
     return revised if revised != chapter else None
 
 
-def check_chapter(editor, story, seed, day, language, target, folder, feedback=()):
+def check_chapter(editor, story, seed, day, language, target, folder, feedback=(), *, max_repairs=MAX_CHAPTER_REPAIRS):
     output_language = '简体中文。标题、摘要和正文必须直接根据原文用自然的普通话撰写。仅证据引文保留原文。' if language=='zh' else 'English. Write the title, summary and narration in English.'
     inputs = [story, day, language, target, seed.model_dump() if seed else None, list(feedback)]
     path = folder / ('chapter-' + digest(['chapter-v3', *inputs]) + '.json')
@@ -102,11 +105,14 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
         review = Review.model_validate(saved['review'])
         if not material_issues(chapter, story, language) and not review.critical_errors and min(review.accuracy,review.fidelity)>=90:
             return chapter, review
-        raise RuntimeError('Invalid approved chapter checkpoint')
+        # An earlier policy may have approved an unqualified reaction as a fact.
+        # Send it back through editing and both reviews before reusing it.
+        saved = {'chapter':saved['chapter'], 'issues':material_issues(chapter, story, language)
+                 or ['Correct unsupported assertions and review the original reporting.'], 'next':1}
     chapter = Chapter.model_validate(saved['chapter']) if saved.get('chapter') else seed
     issues = saved.get('issues', list(feedback))
     first = saved.get('next', 0)
-    for revision in range(first, MAX_CHAPTER_REPAIRS + 1):
+    for revision in range(first, max_repairs + 1):
         if feedback and chapter is not None:
             edits = editor.ask(f'{language}-chapter-patch-{story["id"]}-{revision}',
                 f'Correct the listed findings in the supplied {output_language} chapter. Return the smallest '
@@ -128,7 +134,12 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
                 f'passages and fix each listed issue in all fields. Aim for {target} spoken units. Explain what '
                 'was newly disclosed, attribution and why it matters. Never infer a year from a month or reverse '
                 'actor and recipient. Omit an ambiguous claim. Paraphrase naturally. Include 3-6 supported claims '
-                'with exact original-language excerpts. Article facts cite the article ID; a reported reaction must cite the specific sampled comment as <article-id>:hn:<comment-id>. Omit unsupported optional reactions from all fields.',
+                'with exact original-language excerpts. Article facts cite the article ID. Attribute each reaction '
+                'in the narration and in its private claim as "one HN commenter" or "一位 HN 评论者", citing '
+                'the specific comment as <article-id>:hn:<comment-id>. Omit unsupported optional reactions. '
+                'Explain unfamiliar terms, retain product names, and use established Mandarin terminology in '
+                'Chinese. Include important limitations and context without padding. Keep editorial instructions, '
+                'source IDs and URLs out of the public text.',
                 {'day':day,'source':story,'chapter':chapter.model_dump() if chapter else None,'issues':issues}, Chapter, 5000)
         issues = material_issues(chapter, story, language)
         if issues and all(issue.startswith('Replace the evidence') for issue in issues):
@@ -143,6 +154,9 @@ def check_chapter(editor, story, seed, day, language, target, folder, feedback=(
                 'Verify reported facts against the article and attributed HN reactions against the cited sampled comments. '
                 'Read the headline, summary, spoken text and claim evidence. Verify publication versus event dates, '
                 'actor and recipient, direction, quantities, technical terminology and attributed opinion. '
+                'Confirm what was first disclosed on the requested day, including any dated update. '
+                'Report a stale reshare or unsupported date as a critical error. For scores under 90 give '
+                'specific source-grounded corrections, including missing context and established names. '
                 'Report consequential unsupported claims as critical errors with the specific phrase and correction. '
                 'Only assert a source contradiction when the original supports your reading. Score each dimension 0–100.',
                 {'day':day,'language':language,'source':story,'chapter':chapter.model_dump()}, Review, 2200)
@@ -176,6 +190,53 @@ def assemble(checked, language, day, *, simple=False):
 MAX_EDITION_STORIES = 5
 
 
+def factual_check(editor, story, result, day, language, folder):
+    draft, _ = assemble([result], language, day)
+    cache = folder / ('assembly-' + digest([day, language, draft.model_dump()])[:24])
+    cache.mkdir(exist_ok=True)
+    cached = (cache / f'{language}-facts-1.json').exists()
+    errors = editor.fact_errors(Candidate(1, draft, result[1], []), [story], day, language, cache)
+    return errors, cached
+
+
+def polish(editor, story, original, day, language, target, folder, cached):
+    """Try a single focused revision only after a factually safe fallback exists."""
+    chapter, review = original
+    if passes(review):
+        return original
+    weak = [name for name in SCORES if getattr(review, name) < 90]
+    feedback = ['Improve ' + ', '.join(weak) + ' using only the original reporting. Preserve facts, names, '
+                'attribution and length. Avoid filler.', *review.corrections]
+    inputs = [story, day, language, target, chapter.model_dump(), feedback]
+    checkpoint = folder / ('chapter-' + digest(['chapter-v3', *inputs]) + '.json')
+    if not checkpoint.exists():
+        if cached or not editor.refine or editor.remaining() < 60:
+            return original
+        editor.stats['refinementAttempts'] += 1
+    try:
+        revised = check_chapter(editor, story, chapter, day, language, target, folder,
+                                feedback=feedback, max_repairs=0)
+        if not revised:
+            return original
+        updated, scores = revised
+        if (any(getattr(scores, name) < getattr(review, name) for name in SCORES)
+                or not any(getattr(scores, name) > getattr(review, name) for name in weak)
+                or units(updated.script, language) > max(target, units(chapter.script, language))):
+            return original
+        errors, was_checked = factual_check(editor, story, revised, day, language, folder)
+        if errors:
+            return original
+        if not was_checked:
+            editor.stats['refinementsAccepted'] += 1
+        return revised
+    except (BudgetExceeded, InvalidModelOutput, httpx.TransportError, TimeoutError):
+        return original
+    except httpx.HTTPStatusError as exc:
+        if not retryable_status(exc.response):
+            raise
+        return original
+
+
 def verify_story(editor, story, seed, day, language, target, folder):
     """Freeze a chapter only after both its editorial and independent factual checks."""
     result = check_chapter(editor, story, seed, day, language, target, folder)
@@ -184,14 +245,11 @@ def verify_story(editor, story, seed, day, language, target, folder):
         if result is None:
             return None
         chapter, review = result
-        draft, _ = assemble([result], language, day)
-        cache = folder / ('assembly-' + digest([day, language, draft.model_dump()])[:24])
-        cache.mkdir(exist_ok=True)
         # These are the exact chapter title, summary, narration and takeaway used in the release.
         # Source-independent bookends are built deterministically when the edition is assembled.
-        errors = editor.fact_errors(Candidate(1, draft, review, []), [story], day, language, cache)
+        errors, cached = factual_check(editor, story, result, day, language, folder)
         if not errors:
-            return result
+            return polish(editor, story, result, day, language, target, folder, cached)
         keys = {' '.join(error.casefold().split()) for error in errors}
         if attempt == MAX_FINAL_REPAIR_ROUNDS or any(counts.get(k, 0) >= MAX_REPAIRS_PER_FINDING for k in keys):
             return None
@@ -201,12 +259,18 @@ def verify_story(editor, story, seed, day, language, target, folder):
     return None
 
 
-def edit_edition(editor, stories, day, folder):
+def edit_edition(editor, stories, day, folder, *, on_pair=None):
     """Process the ranked shortlist until enough verified bilingual stories are ready."""
     seeds = {lang:read_seed(folder,lang,stories) for lang in LANGUAGES}
     retained, omitted = [], []
+    deferred = []
     checked = {lang:[] for lang in LANGUAGES}
     planned = min(len(stories), MAX_EDITION_STORIES)
+
+    def checkpoint():
+        save(folder/'chapter-selection.json', {'retained':[s['id'] for s in retained],
+                                               'omitted':omitted, 'deferred':deferred})
+
     for story in stories:
         pair = {}
         try:
@@ -229,6 +293,16 @@ def edit_edition(editor, stories, day, folder):
             if not retained:
                 raise
             break
+        except InvalidModelOutput:
+            omitted.append(story['id'])
+            continue
+        except (httpx.TransportError, httpx.HTTPStatusError, TimeoutError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and not retryable_status(exc.response):
+                raise
+            deferred.append(story['id'])
+            checkpoint()
+            print(f"Deferred {story['id']} after {type(exc).__name__}; {len(retained)} verified bilingual stories", flush=True)
+            continue
         if len(pair) != len(LANGUAGES):
             omitted.append(story['id'])
             continue
@@ -246,12 +320,17 @@ def edit_edition(editor, stories, day, folder):
         retained.append(story)
         for lang in LANGUAGES:
             checked[lang].append(pair[lang])
+        checkpoint()
+        if on_pair is not None:
+            on_pair(len(retained))
         if len(retained) == MAX_EDITION_STORIES:
             break
+    checkpoint()
     if not retained:
+        if deferred:
+            raise EditorialUnavailable('No complete bilingual story before editorial requests were deferred')
         raise NoEligibleDraft('No stories passed factual review in both languages')
     drafts, reviews = {}, {}
     for lang in LANGUAGES:
         drafts[lang], reviews[lang] = assemble(checked[lang],lang,day)
-    save(folder/'chapter-selection.json',{'retained':[s['id'] for s in retained],'omitted':omitted})
     return retained,drafts,reviews

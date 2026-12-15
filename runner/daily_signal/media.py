@@ -3,8 +3,10 @@ import base64
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
+import struct
 import subprocess
 import time
 import wave
@@ -27,9 +29,10 @@ OPENAI_VOICE_PROFILES={
     'zh':{'model':'gpt-realtime-2.1','voice':'cedar'},
 }
 VOICE_PROFILES={
-    'en':{'provider':'edge','voice':'en-US-AndrewNeural','rate':'+0%'},
+    'en':{'provider':'edge','voice':'en-US-GuyNeural','rate':'+0%'},
     'zh':{'provider':'edge','voice':'zh-CN-YunyangNeural','rate':'+0%'},
 }
+ALTERNATE_VOICES = {'en':'en-US-AndrewNeural', 'zh':'zh-CN-YunxiNeural'}
 
 def effective_profile(language, overrides=None):
     overrides = overrides or {}
@@ -53,12 +56,37 @@ class NarrationMismatch(RuntimeError):
         super().__init__(f'Spoken text diverged from approved script ({similarity:.3f})')
         self.diagnostic={'expected':expected,'spoken':spoken,'similarity':similarity}
 
-def normalize(text):
+def pronunciation_aliases(text):
     # Realtime may spell out a product number in its transcript. Accept this
     # exact pronunciation alias without relaxing the overall fidelity gate.
-    text = re.sub(r'(?<![A-Za-z0-9])h[\s-]+two[\s-]+hundred(?![A-Za-z0-9])',
+    return re.sub(r'(?<![A-Za-z0-9])h[\s-]+two[\s-]+hundred(?![A-Za-z0-9])',
                   'H200', text, flags=re.IGNORECASE)
-    return ''.join(c.lower() for c in text if c.isalnum())
+
+
+def normalize(text):
+    return ''.join(c.lower() for c in pronunciation_aliases(text) if c.isalnum())
+
+
+def critical_terms(text):
+    # Similarity alone can miss a changed date or a dropped negation in a long cue.
+    value = pronunciation_aliases(text).casefold().replace('’', "'").replace('−', '-').replace('％', '%')
+    # Edge can emit each decimal separator as a separate word boundary.
+    value = re.sub(r'(?<=\d)\s*([.,])\s*(?=\d)', r'\1', value)
+    value = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', value)
+    value = re.sub(r'(?<=\d)\s+(?=%)', '', value)
+    return re.findall(
+        r'(?:(?<![a-z0-9])[+-])?\d+(?:\.\d+)?%?|[$£€¥](?=\s*\d)'
+        r"|(?<![a-z])(?:no|not|never|neither|nor|without|cannot|none|nothing|nobody|"
+        r"zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion|trillion)(?![a-z])"
+        r"|n't(?![a-z])|[不未没无非否勿零〇一二三四五六七八九十百千万亿两]", value)
+
+
+def validate_transcript(text, spoken):
+    expected, actual = normalize(text), normalize(spoken)
+    similarity = difflib.SequenceMatcher(None, expected, actual, autojunk=False).ratio()
+    if not expected or similarity < .96 or critical_terms(text) != critical_terms(spoken):
+        raise NarrationMismatch(text, spoken, similarity)
+    return similarity
 
 def chunks(text, maximum=260):
     # Prefer punctuation; never drop or invent source script characters.
@@ -117,20 +145,21 @@ def synthesize(text,language,budget,model=None,voice=None,instructions=None):
         else: raise RuntimeError('Narration timed out')
     finally: ws.close()
     if not data or not transcript: raise RuntimeError('Missing audio/transcript')
-    similarity=difflib.SequenceMatcher(None,normalize(text),normalize(transcript),autojunk=False).ratio()
-    if similarity<.96: raise NarrationMismatch(text,transcript,similarity)
+    similarity = validate_transcript(text, transcript)
     return bytes(data),transcript,similarity
 
 def verified_speech(text,lang,budget,dest,index,voice_profile=None):
     profile = effective_profile(lang, voice_profile)
     if profile['provider'] == 'edge':
-        pcm, spoken = synthesize_edge(text, profile['voice'], profile['rate'])
-        similarity = difflib.SequenceMatcher(None, normalize(text), normalize(spoken), autojunk=False).ratio()
-        if similarity < .96:
-            error = NarrationMismatch(text, spoken, similarity)
-            save(dest/f'rejected-{index:04d}-edge.json', error.diagnostic)
-            raise error
-        return pcm, spoken, similarity
+        # Boundary text is provider metadata, not independent speech recognition.
+        for attempt in range(2):
+            pcm, spoken = synthesize_edge(text, profile['voice'], profile['rate'])
+            try:
+                return pcm, spoken, validate_transcript(text, spoken)
+            except NarrationMismatch as error:
+                save(dest/f'rejected-{index:04d}-edge-{attempt+1}.json', error.diagnostic)
+                if attempt:
+                    raise
     if profile['provider'] != 'openai':
         raise ValueError('Unknown narration provider')
     options = {k:v for k,v in profile.items() if k != 'provider'}
@@ -148,6 +177,26 @@ def write_wav(path,data):
         w.setnchannels(1);w.setsampwidth(2);w.setframerate(RATE);w.writeframes(data)
 
 
+def read_checkpoint(path):
+    saved = json.loads(path.read_text())
+    if not isinstance(saved, dict):
+        raise ValueError('Malformed speech checkpoint')
+    return saved
+
+
+def read_segment(text, identity, audio, metadata):
+    saved = read_checkpoint(metadata)
+    with wave.open(str(audio), 'rb') as recording:
+        frames = recording.getnframes()
+        if (recording.getnchannels(), recording.getsampwidth(), recording.getframerate()) != (1, 2, RATE) or not 0 < frames <= RATE * 75:
+            raise ValueError('Invalid saved speech format')
+        pcm = recording.readframes(frames)
+    if (len(pcm) != frames * 2 or saved.get('identity') != identity
+            or saved.get('sha256') != hashlib.sha256(pcm).hexdigest()):
+        raise ValueError('Saved speech checkpoint failed validation')
+    return pcm, saved['spoken'], validate_transcript(text, saved['spoken'])
+
+
 def cached_speech(text, lang, budget, dest, index, voice_profile=None):
     """Atomically checkpoint each verified chunk before starting another paid call."""
     profile = effective_profile(lang, voice_profile)
@@ -156,15 +205,12 @@ def cached_speech(text, lang, budget, dest, index, voice_profile=None):
     cache = dest / 'chunks'; cache.mkdir(parents=True, exist_ok=True)
     audio, metadata = cache / (identity + '.wav'), cache / (identity + '.json')
     if audio.exists() and metadata.exists():
-        saved = json.loads(metadata.read_text())
-        with wave.open(str(audio), 'rb') as f:
-            if (f.getnchannels(), f.getsampwidth(), f.getframerate()) != (1, 2, RATE) or not 0 < f.getnframes() <= RATE * 75:
-                raise RuntimeError('Invalid saved speech format')
-            pcm = f.readframes(f.getnframes())
-        similarity = difflib.SequenceMatcher(None, normalize(text), normalize(saved['spoken']), autojunk=False).ratio()
-        if saved.get('identity') != identity or saved.get('sha256') != hashlib.sha256(pcm).hexdigest() or similarity < .96:
-            raise RuntimeError('Saved speech checkpoint failed validation')
-        return pcm, saved['spoken'], similarity
+        try:
+            return read_segment(text, identity, audio, metadata)
+        except (ValueError, TypeError, KeyError, wave.Error, EOFError, struct.error, NarrationMismatch) as exc:
+            if profile['provider'] != 'edge':
+                raise RuntimeError('Saved speech checkpoint failed validation') from exc
+            print(f'{lang} segment {index} failed validation; regenerating with Edge', flush=True)
     pcm, spoken, similarity = verified_speech(text, lang, budget, dest, index, voice_profile)
     tmp = cache / (identity + '.tmp.wav')
     write_wav(tmp, pcm); tmp.replace(audio)
@@ -183,11 +229,15 @@ def reuse_completed(folder, lang, sections, voice_profile, minimum_duration):
     mp3 = folder / f'{lang}.mp3'
     if not timing_path.is_file() or not mp3.is_file():
         return None
-    saved = json.loads(timing_path.read_text())
+    saved = read_checkpoint(timing_path)
     expected = [(text, s['title'], s['source'], i + 1) for i, s in enumerate(sections)
                 for text in chunks(s['script'], 160 if lang == 'zh' else 260)]
     actual = [(c['text'], c['title'], c['source'], c['chapter']) for c in saved['cues']]
-    if not saved.get('voiceProfile') or expected != actual or effective_profile(lang, saved['voiceProfile']) != effective_profile(lang, voice_profile):
+    allowed = [effective_profile(lang, voice_profile)]
+    if voice_profile is None:
+        # A pre-switch Andrew track can still be reused if it passes every check.
+        allowed.append(effective_profile(lang, {'voice': ALTERNATE_VOICES[lang]}))
+    if saved.get('voiceProfile') not in allowed or expected != actual:
         return None
     expected_hash = saved.get('fileHashes', {}).get('mp3')
     if not expected_hash:
@@ -197,15 +247,18 @@ def reuse_completed(folder, lang, sections, voice_profile, minimum_duration):
     previous_end = 0
     starts = {}
     for cue in saved['cues']:
-        similarity = difflib.SequenceMatcher(None, normalize(cue['text']), normalize(cue['spoken']), autojunk=False).ratio()
-        if similarity < .96 or abs(cue['start'] - previous_end) > .05 or cue['end'] <= cue['start']:
+        validate_transcript(cue['text'], cue['spoken'])
+        if (not math.isfinite(cue['start']) or not math.isfinite(cue['end'])
+                or abs(cue['start'] - previous_end) > .05 or cue['end'] <= cue['start']):
             raise RuntimeError('Saved recording failed transcript/timing validation')
         starts.setdefault(sections[cue['chapter']-1]['id'], cue['start'])
         previous_end = cue['end']
-    if list(starts) != [s['id'] for s in sections] or starts != saved['starts']:
+    if (list(starts) != [s['id'] for s in sections] or starts != saved['starts']
+            or starts[sections[0]['id']] != 0):
         raise RuntimeError('Saved recording has an invalid chapter map')
     duration = track_duration(mp3)
-    if not minimum_duration <= duration <= MAX_DURATION_SECONDS or abs(duration - saved['duration']) > .6 or abs(previous_end - duration) > .6:
+    if (not minimum_duration <= duration <= MAX_DURATION_SECONDS or not math.isfinite(saved['duration'])
+            or abs(duration - saved['duration']) > .6 or abs(previous_end - duration) > .6):
         raise RuntimeError('Saved recording failed duration validation')
     return saved
 
@@ -247,19 +300,25 @@ def frame(path,date,lang,title,source,caption,index,total):
 
 def render(date,lang,draft,stories,budget,folder,media_prefix=None,progress=None,voice_profile=None, *, reduced=False, include_video=False):
     minimum = 1 if reduced or len(stories) < 4 else MIN_DURATION_SECONDS
-    alternate = {'en': 'en-US-GuyNeural', 'zh': 'zh-CN-YunxiNeural'}[lang]
-    marker = folder / lang / 'fallback-voice.json'
     if voice_profile is not None:
         return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, minimum=minimum, include_video=include_video)
-    if not marker.exists():
+    primary = VOICE_PROFILES[lang]['voice']
+    alternate = ALTERNATE_VOICES[lang]
+    marker = folder / lang / 'fallback-voice.json'
+    if marker.is_file():
+        # Old English fallback markers point to Guy, now the primary voice.
         try:
-            return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, None, minimum=minimum, include_video=include_video)
-        except EdgeUnavailable:
-            save(marker, {'voice': alternate})
-            print(f'{lang} primary voice unavailable; retrying entire track with {alternate}', flush=True)
-    if json.loads(marker.read_text()) != {'voice': alternate}:
-        raise RuntimeError('Unknown saved fallback voice')
-    return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, {'voice': alternate}, minimum=minimum, include_video=include_video)
+            if read_checkpoint(marker) == {'voice': alternate}:
+                primary, alternate = alternate, primary
+        except ValueError:
+            print(f'{lang} invalid voice marker; using the default narrator', flush=True)
+    profile = None if primary == VOICE_PROFILES[lang]['voice'] else {'voice': primary}
+    try:
+        return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, profile, minimum=minimum, include_video=include_video)
+    except (EdgeUnavailable, NarrationMismatch):
+        save(marker, {'voice': alternate})
+        print(f'{lang} {primary} unavailable; retrying entire track with {alternate}', flush=True)
+        return render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, {'voice': alternate}, minimum=minimum, include_video=include_video)
 
 
 def render_track(date, lang, draft, stories, budget, folder, media_prefix, progress, voice_profile, *, minimum=MIN_DURATION_SECONDS, include_video=False):
@@ -268,7 +327,14 @@ def render_track(date, lang, draft, stories, budget, folder, media_prefix, progr
     byid={s['id']:s for s in stories}
     sections += [{'id':c.source_id,'title':c.title,'script':c.script,'source':byid[c.source_id]['url'].split('/')[2]} for c in draft.chapters]
     sections += [{'id':'closing','title':'总结' if lang=='zh' else 'Takeaways','script':draft.closing,'source':'Daily Signal'}]
-    timing = reuse_completed(folder,lang,sections,voice_profile,minimum)
+    try:
+        timing = reuse_completed(folder,lang,sections,voice_profile,minimum)
+    except (ValueError, KeyError, TypeError, AttributeError, RuntimeError,
+            subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        if effective_profile(lang, voice_profile)['provider'] != 'edge':
+            raise
+        print(f'{lang} saved recording failed validation; rebuilding from verified segments', flush=True)
+        timing = None
     if timing is None:
         timing = render_audio(lang, sections, budget, folder, progress, voice_profile, minimum)
     else:

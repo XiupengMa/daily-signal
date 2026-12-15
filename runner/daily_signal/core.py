@@ -54,15 +54,20 @@ class Budget:
     def __init__(self, path, limit=5.00):
         self.path = Path(path); self.limit = min(float(limit), 5.00)
         self.entries = json.loads(self.path.read_text()) if self.path.exists() else []
+        self.before_request = None
     @property
     def spent(self): return sum(e['usd'] for e in self.entries)
     def reserve(self, label, usd):
+        if not math.isfinite(usd) or usd < 0:
+            raise ValueError('Invalid request reservation')
         if self.spent + usd > self.limit:
             raise BudgetExceeded(f'Daily API budget exhausted: ${self.spent:.3f} + ${usd:.3f} > ${self.limit:.2f}')
+        if self.before_request:
+            self.before_request(self.spent, usd)
         self.entries.append({'label': label, 'usd': usd, 'state': 'reserved'})
         save(self.path, self.entries); return len(self.entries)-1
     def settle(self, index, usd):
-        if usd > self.entries[index]['usd'] + .001:
+        if not math.isfinite(usd) or usd < 0 or usd > self.entries[index]['usd'] + .00000001:
             self.entries[index].update(usd=usd, state='pricing-mismatch'); save(self.path, self.entries)
             raise RuntimeError('Metered charge exceeded reservation; pricing configuration needs review')
         self.entries[index].update(usd=usd, state='metered'); save(self.path, self.entries)

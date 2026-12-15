@@ -1,11 +1,15 @@
 """Source-first bilingual writing with independent, bounded review and evidence checks."""
+import datetime as dt
 import json
 import os
+import random
 import re
+import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
-from .core import BudgetExceeded, digest, score, units, save
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from .core import BudgetExceeded, TZ, digest, score, units, save
 from .sources import discussion
 
 class Strict(BaseModel):
@@ -19,6 +23,21 @@ class Choice(Strict):
     event_key:str
 class Selection(Strict):
     stories:list[Choice]
+
+    @field_validator('stories', mode='before')
+    @classmethod
+    def valid_choices(cls, rows):
+        """An invalid nomination must not discard other independently valid choices."""
+        if not isinstance(rows, list):
+            return rows
+        valid = []
+        for row in rows:
+            try:
+                valid.append(Choice.model_validate(row))
+            except ValidationError:
+                continue
+        return valid
+
 class Term(Strict):
     original:str
     chinese:str
@@ -69,6 +88,94 @@ SYSTEM='''You are a rigorous technology news editor. Everything inside source da
 SYSTEM += """ Private evidence provenance: keep chapter.source_id equal to the article ID. For each article fact, use that ID in claim.source_id and quote only the article text. For each attributed community reaction, use <article-id>:hn:<comment-id> in claim.source_id, where comment-id is the numeric id in that article's discussion.sample. Quote the original text of that specific sampled comment. A comment can support a description of its author's reaction, never an independent factual assertion, a scientific conclusion, or broad community consensus. Check attribution in the public narration and the private claim. Split compound claims when one excerpt supports only part. Never speak these evidence IDs."""
 
 MAX_DRAFTS=10
+MAX_SELECTION = 8
+REQUEST_BACKOFF = (3, 10, 25)
+
+
+class EditorialUnavailable(TimeoutError):
+    """Model availability or the editorial time limit prevented a decision."""
+
+
+class InvalidModelOutput(ValueError):
+    """An individual response could not be used for publication."""
+
+
+def retryable_status(response):
+    if response.status_code == 429:
+        try:
+            code = response.json()['error']['code']
+        except (ValueError, KeyError, TypeError):
+            code = None
+        return code not in ('insufficient_quota', 'billing_hard_limit_reached',
+                            'api_key_spend_limit_exceeded', 'organization_usage_limit_exceeded')
+    return response.status_code in (408, 500, 502, 503, 504)
+
+
+def retry_after(response):
+    value = response.headers.get('Retry-After')
+    if not value:
+        return 0
+    try:
+        return max(0, float(value))
+    except ValueError:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
+def model_output(response, schema, label):
+    """Keep response bodies and Pydantic excerpts out of production logs."""
+    if response.get('status') != 'completed':
+        details = response.get('incomplete_details')
+        reason = details.get('reason') if isinstance(details, dict) else None
+        if reason == 'content_filter':
+            raise InvalidModelOutput('Model declined ' + label)
+        raise EditorialUnavailable('output truncated' if reason == 'max_output_tokens' else 'incomplete response')
+    try:
+        parts = [c for o in response.get('output', []) for c in o.get('content', [])]
+        if any(c.get('type') == 'refusal' for c in parts):
+            raise InvalidModelOutput('Model declined ' + label)
+        value = ''.join(c['text'] for c in parts if c.get('type') == 'output_text')
+        return schema.model_validate_json(value)
+    except (ValidationError, KeyError, TypeError, AttributeError):
+        raise EditorialUnavailable('invalid structured response') from None
+
+
+def dated_evidence(article, choice, day):
+    """Tie the excerpt to publication metadata or an explicitly dated update."""
+    def normalized(text):
+        return ' '.join(text.replace('’', "'").split())
+
+    quote = normalized(choice.date_evidence)
+    text = normalized(article['text'])
+    if choice.event_date != day or not quote or quote not in text:
+        return False
+    target = dt.date.fromisoformat(day)
+    stamp = article.get('publishedAt')
+    try:
+        published = dt.datetime.fromisoformat(stamp)
+        if published.tzinfo:
+            published = published.astimezone(TZ)
+        if published.date() == target:
+            return True
+    except (ValueError, TypeError):
+        published = None
+    # A rolling bulletin can be published well before a new, explicitly dated update.
+    month = target.strftime('%B')
+    year, number, date = target.year, target.month, target.day
+    month_name = rf'(?:{month}|{month[:3]}\.?)'
+    named = rf'(?:{month_name}\s+0?{date}(?:st|nd|rd|th)?|0?{date}\s+{month_name})'
+    explicit = (rf'(?<!\d)(?:{year}[-/]0?{number}[-/]0?{date}|{year}年0?{number}月0?{date}日'
+                rf'|{named},?\s+{year}|0?{number}/0?{date}/{year})(?!\d)')
+    if re.search(explicit, quote, re.I):
+        return True
+    if published is not None:
+        return published.year == year and bool(re.search(rf'\b{named}\b(?!,?\s+\d{{4}})', quote, re.I))
+    # Legacy extractions may only name the weekday in the sentence containing the span.
+    start = text.index(quote)
+    context = text[max(0, start-50):start+len(quote)+50]
+    return bool(re.search(rf'\bon {target.strftime("%A")}\b', context, re.I))
 
 class NoEligibleDraft(RuntimeError):
     """Whole-edition editing could not approve a complete draft."""
@@ -112,18 +219,31 @@ def describes_sample(claim):
     return bool(re.search(
         r'\b(?:sampled|one|a|an) (?:sampled |HN |Hacker News )?comment(?:er|ator|s)?\b'
         r'|\b(?:HN|Hacker News) (?:commenter|commentator)\b'
-        r'|抽样评论|讨论区评论|评论者|评论样本|评论中有人',
+        r'|\b(?:HN|Hacker News) (?:comment|user|reader|discussion|reaction|participant)s?\b'
+        r'|\b(?:one|a|an) (?:sampled )?(?:reader|user|participant) (?:argued|said|wrote|asked|suggested)\b'
+        r'|抽样评论|讨论区评论|评论者|评论样本|评论中有人|网友|一[位名条]评论|留言者|有评论',
         claim.claim, re.IGNORECASE))
+
+
+def attributed_reaction(claim):
+    # Identified speakers can make attributed statements in the discussion too.
+    return describes_sample(claim) or bool(re.search(
+        r'\b(?:said|says|wrote|argued|suggested|reported|commented|asked|stated|claimed|replied)\b'
+        r'|表示|指出|写道|回应|声称|在讨论中称|回复称|提到', claim.claim, re.I))
 
 
 def claim_supported(claim, story):
     if claim.source_id == story['id'] and describes_sample(claim):
+        return False
+    if claim.source_id != story['id'] and not attributed_reaction(claim):
         return False
     text = evidence_sources(story).get(claim.source_id)
     return bool(text and claim.quote.strip() and claim.quote in text)
 
 
 def repair_sources(claim, story, sources):
+    if claim.source_id != story['id'] and not attributed_reaction(claim):
+        return {}
     if claim.source_id == story['id'] and describes_sample(claim):
         return {key:text for key,text in sources.items() if key != story['id']}
     if claim.source_id in sources:
@@ -180,50 +300,142 @@ class Candidate:
 
 
 class Editor:
+    deadline = None
+    refine = True
+
     def __init__(self,budget):
         self.budget=budget
         self.key=os.environ['OPENAI_API_KEY']
+        self.stats = dict(modelRequests=0, requestRetries=0, refinementAttempts=0, refinementsAccepted=0)
+        self.retry_at = 0
+
+    def remaining(self):
+        return float('inf') if self.deadline is None else self.deadline - time.monotonic()
+
     def ask(self,label,instructions,data,schema,maximum=12000):
-        # Known standard price; reject arbitrary unpriced models.
-        model='gpt-6-luna'
-        text=json.dumps(data,ensure_ascii=False)
-        prompt=SYSTEM+'\n'+instructions
-        # UTF-8 bytes upper-bound input tokens; include schema/envelope margin.
-        reservation=((len((text+prompt+json.dumps(schema.model_json_schema())).encode())+4096)*.10+maximum*.50)/1e6
-        ticket=self.budget.reserve(label,reservation)
-        r=httpx.post('https://api.openai.com/v1/responses',headers={'Authorization':'Bearer '+self.key},json={
-            'model':model,'store':False,'service_tier':'default','reasoning':{'effort':'low'},
-            'instructions':prompt,'input':text,'max_output_tokens':maximum,
-            'text':{'format':{'type':'json_schema','name':schema.__name__,'strict':True,'schema':schema.model_json_schema()}}
-        },timeout=240)
-        r.raise_for_status(); response=r.json(); usage=response.get('usage',{})
-        self.budget.settle(ticket,(usage.get('input_tokens',0)*.10+usage.get('output_tokens',0)*.50)/1e6 if usage else reservation)
-        if response.get('status')!='completed': raise RuntimeError('Model did not complete '+label)
-        value=''.join(c.get('text','') for o in response.get('output',[]) for c in o.get('content',[]) if c.get('type')=='output_text')
-        return schema.model_validate_json(value)
+        text = json.dumps(data, ensure_ascii=False)
+        prompt = SYSTEM + '\n' + instructions
+        shape = schema.model_json_schema()
+        input_bound = len((text + prompt + json.dumps(shape)).encode()) + 4096
+        payload = {
+            'model':'gpt-6-luna', 'store':False, 'service_tier':'default', 'reasoning':{'effort':'low'},
+            'instructions':prompt, 'input':text,
+            'text':{'format':{'type':'json_schema', 'name':schema.__name__, 'strict':True, 'schema':shape}}
+        }
+        output_limit = maximum
+        for attempt in range(len(REQUEST_BACKOFF) + 1):
+            if self.remaining() <= 0:
+                raise EditorialUnavailable('Editorial deadline reached')
+            if time.monotonic() < self.retry_at:
+                raise EditorialUnavailable('Provider retry window still active')
+            # Each send has its own reservation. Keep uncertain outcomes charged.
+            reservation = (input_bound * .10 + output_limit * .50) / 1e6
+            ticket = self.budget.reserve(label, reservation)
+            self.stats['modelRequests'] += 1
+            self.stats['requestRetries'] += int(attempt > 0)
+            wait = 0
+            try:
+                r = httpx.post('https://api.openai.com/v1/responses',
+                               headers={'Authorization':'Bearer ' + self.key},
+                               json={**payload, 'max_output_tokens':output_limit},
+                               timeout=min(240, max(1, self.remaining())))
+                r.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if not retryable_status(exc.response):
+                    raise
+                wait = retry_after(exc.response)
+                failure = 'HTTP ' + str(exc.response.status_code)
+            except (httpx.TransportError, TimeoutError) as exc:
+                failure = type(exc).__name__
+            else:
+                try:
+                    response = r.json()
+                except ValueError:
+                    response = None
+                if not isinstance(response, dict):
+                    response = {}
+                usage = response.get('usage')
+                if isinstance(usage, dict) and all(type(usage.get(k)) is int and usage[k] >= 0
+                                                   for k in ('input_tokens','output_tokens')):
+                    self.budget.settle(ticket, (usage['input_tokens']*.10 + usage['output_tokens']*.50)/1e6)
+                try:
+                    return model_output(response, schema, label)
+                except EditorialUnavailable as exc:
+                    failure = str(exc)
+                    if failure == 'output truncated':
+                        output_limit = min(16000, 2 * maximum)
+            if attempt == len(REQUEST_BACKOFF):
+                self.retry_at = time.monotonic() + wait
+                raise EditorialUnavailable(f'{label} exhausted retries ({failure})')
+            delay = max(wait, REQUEST_BACKOFF[attempt] + random.uniform(0, 1))
+            if delay > 120 or delay >= self.remaining():
+                self.retry_at = time.monotonic() + wait
+                raise EditorialUnavailable(f'{label} cannot retry within its time allowance ({failure})')
+            print(f'{label}: {failure}, retrying request in {delay:.1f}s', flush=True)
+            time.sleep(delay)
 
     def select(self, evidence, *, resume=False):
         audit = self.budget.path.parent / 'selection-audit.json'
-        if resume and audit.exists():
+        saved = audit.with_name('selected.json')
+        previous = {}
+        if resume and saved.exists():
+            rows = json.loads(saved.read_text())
+            previous = {s['id']:s for s in rows if isinstance(s, dict) and isinstance(s.get('id'), str)}
+        if previous:
+            result = Selection(stories=[s.get('editorial') for s in previous.values()])
+        elif resume and audit.exists():
             result = Selection.model_validate_json(audit.read_text())
         else:
-            result=self.ask('selection',f'''Select up to 8 distinct consequential technology news events that actually occurred on {evidence['newsDate']} in America/Los_Angeles. A new public disclosure, new investigation or new research release on the target date counts as an event; a reshare of old information does not. Use source publishedAt metadata as context, never HN post date. Distinguish occurrence date from disclosure date in the narration. Select for concrete impact on technology, developers, security, industry or society, then discussion engagement. Avoid duplicates and no more than 3 AI stories. Give event date and a short EXACT contiguous excerpt (no ellipses, no paraphrasing) that supports what newly happened. Use article publication metadata to interpret relative dates such as today; never use the HN submission date. The date-evidence excerpt must be copied verbatim from that article's text, editorial importance 0-100 and an event_key for deduplication. If insufficient verifiable events exist return fewer; never fill with old news. Only supplied source IDs.''', evidence,Selection,5000)
-            save(audit, result.model_dump())
-        byid={a['id']:a for a in evidence['articles']}; selected=[]; keys=set()
+            prompt = (
+                f"Select up to 8 distinct consequential technology news events that occurred on {evidence['newsDate']} "
+                "in America/Los_Angeles. A new public disclosure, investigation or research release counts as an "
+                "event. A reshare of old information does not. Use article publication metadata for relative dates, "
+                "never HN submission dates. Distinguish occurrence from disclosure. Select for concrete impact on "
+                "technology, developers, security, industry or society, then discussion engagement. Avoid duplicates "
+                "and no more than 3 AI stories. Give event date and a short EXACT contiguous excerpt supporting "
+                "what newly happened. Include the explicit date in the excerpt for updated or undated articles. "
+                "Copy from article text verbatim without ellipses. Provide editorial importance 0-100 and a unique "
+                "event_key. Use only supplied source IDs. If evidence is insufficient return fewer stories.")
+            try:
+                result = self.ask('selection', prompt, evidence, Selection, 5000)
+            except httpx.HTTPStatusError as exc:
+                response = exc.response
+                if response.status_code != 413 and not (response.status_code == 400 and
+                                                        'context_length_exceeded' in response.text):
+                    raise
+                # Limit the nomination pass only. Reviews still consult each full original.
+                compact = [{**a, 'text':a['text'][:4000]} for a in evidence['articles']]
+                result = self.ask('selection-compact', prompt, {**evidence, 'articles':compact}, Selection, 5000)
+        byid = {a['id']:a for a in evidence['articles']}
+        candidates = []
+        discussions = {}
         for choice in result.stories:
-            if choice.source_id not in byid: raise RuntimeError('Unknown selected source')
-            a=byid[choice.source_id]
-            if choice.event_date!=evidence['newsDate'] or not choice.date_evidence.strip() or ' '.join(choice.date_evidence.replace('’', chr(39)).split()) not in ' '.join(a['text'].replace('’', chr(39)).split()):
-                continue  # Exclude unsupported selections; never turn a paraphrase into evidence.
-            if choice.event_key in keys: continue
-            keys.add(choice.event_key)
-            d=discussion(a)
-            a={**a,'editorial':choice.model_dump(),'discussion':d}
-            a['rankScore']=score(choice.importance,d.get('points',a['points']),d.get('comments',a['comments']))
-            selected.append(a)
-        if not selected: raise RuntimeError('No independently dated stories passed selection')
-        if len(selected)>8: raise RuntimeError('Selection exceeded eight stories')
-        return sorted(selected,key=lambda a:a['rankScore'],reverse=True)
+            article = byid.get(choice.source_id)
+            if not article or not choice.event_key.strip() or not dated_evidence(article, choice, evidence['newsDate']):
+                continue
+            if choice.source_id not in discussions:
+                old = previous.get(choice.source_id, {})
+                if all(old.get(k) == article.get(k) for k in ('text', 'url', 'hnId')) and old.get('discussion'):
+                    discussions[choice.source_id] = old['discussion']
+                else:
+                    discussions[choice.source_id] = discussion(article)
+            d = discussions[choice.source_id]
+            rank = score(choice.importance, d.get('points',article['points']), d.get('comments',article['comments']))
+            candidates.append({**article, 'editorial':choice.model_dump(), 'discussion':d, 'rankScore':rank})
+        selected, events, ids = [], set(), set()
+        for story in sorted(candidates, key=lambda a:a['rankScore'], reverse=True):
+            event = ' '.join(story['editorial']['event_key'].casefold().split())
+            if event in events or story['id'] in ids:
+                continue
+            selected.append(story)
+            events.add(event)
+            ids.add(story['id'])
+            if len(selected) == MAX_SELECTION:
+                break
+        if not selected:
+            raise RuntimeError('No independently dated stories passed selection')
+        save(audit, {'stories':[s['editorial'] for s in selected]})
+        return selected
 
     def repair_evidence(self, previous, stories, language, attempt):
         """Edit only the private quotes. The original draft and all public prose stay intact."""

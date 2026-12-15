@@ -8,7 +8,7 @@ def restore_editorial(source,destination,day):
     if not evidence.exists():return False
     if json.loads(evidence.read_text()).get('newsDate')!=day:
         raise RuntimeError('Recovery evidence is for a different news day')
-    allowed=re.compile(r'(sources|selected|selection-audit|chapter-[a-f0-9]{64}|(?:en|zh)-(?:approved|draft-\d+|review-\d+|facts-\d+))\.json')
+    allowed=re.compile(r'(sources|selected|selection-audit|chapter-selection|chapter-[a-f0-9]{64}|(?:en|zh)-(?:approved|draft-\d+|review-\d+|facts-\d+))\.json')
     destination.mkdir(parents=True,exist_ok=True)
     for path in source.iterdir():
         if path.is_file() and allowed.fullmatch(path.name):shutil.copyfile(path,destination/path.name)
