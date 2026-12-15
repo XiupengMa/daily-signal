@@ -1,9 +1,11 @@
 'use client';
 
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {CSSProperties, KeyboardEvent, SyntheticEvent} from 'react';
+import Link from 'next/link';
 import {ArrowLeft, ArrowUpRight, AudioLines, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Download, FileText, Headphones, List, Pause, Play, Search, Video, X} from 'lucide-react';
 import type {Edition} from '@/lib/edition';
+import {archiveUrl, archiveView, playbackFormat} from '@/lib/edition-navigation';
 import {chapterAt, chapterScripts, formatTime, languagePosition, workspaceChapters} from '@/lib/chapter-workspace';
 import type {Language, WorkspaceChapter} from '@/lib/chapter-workspace';
 
@@ -14,14 +16,20 @@ const chapterTitle = (chapter: WorkspaceChapter | undefined, language: Language)
 
 export default function Home() {
   const [dates, setDates] = useState<string[]>([]);
-  const [date, setDate] = useState('');
+  const [requestedDate, setRequestedDate] = useState<string | null>(null);
+  const [readingDate, setReadingDate] = useState('');
+  const [checkedAt, setCheckedAt] = useState<Date | null>(null);
+  const [archiveError, setArchiveError] = useState(false);
+  const {date, latest, missing, newer, waiting, today, delayed} = useMemo(
+    () => archiveView(dates, requestedDate, readingDate, checkedAt ?? new Date(0)),
+    [dates, requestedDate, readingDate, checkedAt],
+  );
   const [edition, setEdition] = useState<Edition | null>(null);
   const [language, setLanguage] = useState<Language>('en');
-  const [mode, setMode] = useState<'audio' | 'video'>('audio');
+  const [preferredMode, setMode] = useState<'audio' | 'video'>('audio');
   const [speed, setSpeed] = useState(1);
   const [query, setQuery] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [failedDate, setFailedDate] = useState('');
   const [mediaError, setMediaError] = useState(false);
   const [playNotice, setPlayNotice] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -42,6 +50,7 @@ export default function Home() {
   const story = storyIndex >= 0 ? edition?.items[storyIndex] : undefined;
   const currentChapter = chapterAt(chapters, language, currentTime);
   const track = edition?.media[language];
+  const mode = playbackFormat(preferredMode, track);
   const mediaSource = mode === 'audio' ? track?.audio : track?.video;
   const narration = edition?.narration?.[language];
   const selectedScript = selected ? scripts[selected.id] : undefined;
@@ -54,29 +63,105 @@ export default function Home() {
   const storyLabel = storyIndex >= 0 ? (chinese ? `动态 ${storyIndex + 1} / ${edition?.items.length}` : `STORY ${storyIndex + 1} OF ${edition?.items.length}`) : (chinese ? '本期简报' : 'THE BRIEFING');
 
   useEffect(() => {
-    const controller = new AbortController();
-    fetch('/api/editions', {signal: controller.signal}).then(r => {if (!r.ok) throw Error(); return r.json() as Promise<{dates: string[]}>;}).then(data => {
-      setDates(data.dates);
-      const requested = new URLSearchParams(location.search).get('date') || '';
-      setDate(data.dates.includes(requested) ? requested : data.dates[0] || '');
-      if (!data.dates.length) setLoading(false);
-    }).catch(e => {if (e.name !== 'AbortError') {setError('The archive could not be loaded. Please refresh to try again.'); setLoading(false);}});
-    return () => controller.abort();
+    let pending: AbortController | undefined;
+    let disposed = false;
+    async function refresh() {
+      if (pending) return;
+      const controller = new AbortController();
+      pending = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 15000);
+      try {
+        const response = await fetch('/api/editions', {cache: 'no-store', signal: controller.signal});
+        if (!response.ok) throw Error();
+        const data = await response.json() as {dates: string[]};
+        if (!Array.isArray(data.dates) || data.dates.some(value => !/^\d{4}-\d{2}-\d{2}$/.test(value))) throw Error();
+        if (disposed) return;
+        setRequestedDate(new URLSearchParams(location.search).get('date'));
+        setDates(data.dates);
+        setCheckedAt(new Date());
+        setArchiveError(false);
+      } catch {
+        // An unavailable index must never interrupt the loaded recording.
+        if (!disposed) setArchiveError(true);
+      } finally {
+        window.clearTimeout(timeout);
+        pending = undefined;
+      }
+    }
+    function refreshVisible() {
+      if (!document.hidden) void refresh();
+    }
+    void refresh();
+    const interval = window.setInterval(refreshVisible, 60000);
+    window.addEventListener('focus', refreshVisible);
+    window.addEventListener('online', refreshVisible);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      disposed = true;
+      pending?.abort();
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshVisible);
+      window.removeEventListener('online', refreshVisible);
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
   }, []);
 
+  const openEdition = useCallback((requested: string | null, push = true) => {
+    if ((requested ?? latest) !== date) {
+      mediaRef.current?.pause();
+      setReadingDate('');
+      setEdition(null);
+    }
+    if (push && requestedDate !== requested) history.pushState(null, '', archiveUrl(location.href, requested));
+    setRequestedDate(requested);
+    setArchiveOpen(false);
+  }, [date, latest, requestedDate]);
+
   useEffect(() => {
-    if (!date) return;
+    function restoreLocation() {
+      const requested = new URLSearchParams(location.search).get('date');
+      if (requested !== requestedDate) openEdition(requested, false);
+    }
+    window.addEventListener('popstate', restoreLocation);
+    return () => window.removeEventListener('popstate', restoreLocation);
+  }, [requestedDate, openEdition]);
+
+  useEffect(() => {
+    if (!date || edition?.date === date) return;
     const controller = new AbortController();
-    mediaRef.current?.pause();
+    let disposed = false;
+    const timeout = window.setTimeout(() => controller.abort(), 15000);
     pendingSeek.current = null;
     resumePlayback.current = false;
-    setPlaying(false); setCurrentTime(0); setLoading(true); setMediaError(false); setPlayNotice(false); setError(''); setQuery(''); setMobileDetail(false); setTab('summary');
-    fetch('/api/editions?date=' + date, {signal: controller.signal}).then(r => {if (!r.ok) throw Error(); return r.json() as Promise<Edition>;}).then(data => {
-      setEdition(data); setSelectedId(workspaceChapters(data)[0]?.id || ''); setLoading(false);
-      history.replaceState(null, '', '?date=' + date);
-    }).catch(e => {if (e.name !== 'AbortError') {setError('This edition could not be loaded. Please try again.'); setLoading(false);}});
-    return () => controller.abort();
-  }, [date]);
+    async function loadEdition() {
+      try {
+        const response = await fetch('/api/editions?date=' + encodeURIComponent(date), {signal: controller.signal, cache: 'no-store'});
+        if (!response.ok) throw Error();
+        const data = await response.json() as Edition;
+        if (disposed) return;
+        if (data.date !== date) throw Error();
+        setSelectedId(workspaceChapters(data)[0]?.id || '');
+        setEdition(data);
+        setFailedDate('');
+        setPlaying(false);
+        setCurrentTime(0);
+        setMediaError(false);
+        setPlayNotice(false);
+        setQuery('');
+        setMobileDetail(false);
+        setTab('summary');
+      } catch {
+        if (!disposed) setFailedDate(date);
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    void loadEdition();
+    return () => {
+      disposed = true;
+      controller.abort();
+    };
+  }, [date, checkedAt, edition?.date]);
 
   useEffect(() => {if (mediaRef.current) mediaRef.current.playbackRate = speed;}, [speed]);
 
@@ -87,6 +172,7 @@ export default function Home() {
   }
 
   function seek(seconds: number) {
+    setReadingDate(date);
     const target = Math.max(0, Math.min(seconds, Math.max(0, duration - .01)));
     pendingSeek.current = target;
     updateTime(target);
@@ -97,6 +183,7 @@ export default function Home() {
   }
 
   function selectChapter(chapter: WorkspaceChapter) {
+    setReadingDate(date);
     if (chapter.start) seek(chapter.start[language]);
     setSelectedId(chapter.id); setMobileDetail(true);
     // Keep desktop chapter context visible; on a phone the detail is a new view.
@@ -104,6 +191,7 @@ export default function Home() {
   }
 
   function switchMedia(nextMode: 'audio' | 'video', nextLanguage: Language) {
+    nextMode = playbackFormat(nextMode, edition?.media[nextLanguage]);
     if (mode === nextMode && language === nextLanguage) return;
     const media = mediaRef.current;
     const now = pendingSeek.current ?? media?.currentTime ?? currentTime;
@@ -161,7 +249,7 @@ export default function Home() {
     onLoadedMetadata: mediaReady,
     onTimeUpdate: (event: SyntheticEvent<HTMLMediaElement>) => updateTime(event.currentTarget.currentTime),
     onSeeked: (event: SyntheticEvent<HTMLMediaElement>) => updateTime(event.currentTarget.currentTime),
-    onPlay: () => {setPlaying(true); setPlayNotice(false);},
+    onPlay: () => {setReadingDate(date); setPlaying(true); setPlayNotice(false);},
     onPause: () => setPlaying(false),
     onEnded: () => setPlaying(false),
     onError: () => {setMediaError(true); setPlaying(false); resumePlayback.current = false;},
@@ -169,31 +257,69 @@ export default function Home() {
   const sourceItems = story ? [story] : edition?.items || [];
   const sourceCount = sourceItems.reduce((count, item) => count + item.sources.length, 0);
 
-  return <main className={mobileDetail ? 'site detail-view' : 'site'}>
+  function formatSwitch(mobile: boolean) {
+    if (!track?.audio || !track.video) return null;
+    return <div className={mobile ? 'mobile-format-switch mode-switch' : 'mode-switch'} role="group" aria-label={mobile ? 'Chapter media format' : 'Media format'}>
+      <button aria-pressed={mode === 'audio'} className={mode === 'audio' ? 'active' : ''} onClick={() => switchMedia('audio', language)}><Headphones size={mobile ? 14 : 16}/>{chinese ? '收听' : 'Listen'}</button>
+      <button aria-pressed={mode === 'video'} className={mode === 'video' ? 'active' : ''} onClick={() => switchMedia('video', language)}><Video size={mobile ? 14 : 16}/>{chinese ? '观看' : 'Watch'}</button>
+    </div>;
+  }
+
+  return <main className={edition?.date === date && mobileDetail ? 'site detail-view' : 'site'}>
     <a className="skip-link" href="#workspace">{chinese ? '跳到章节' : 'Skip to chapters'}</a>
     <header className="topbar">
-      <a className="brand" href="/" aria-label="Daily Signal home"><AudioLines size={27} strokeWidth={2.3}/><span>Daily Signal</span></a>
+      <Link className="brand" href="/" aria-label="Daily Signal home" onNavigate={() => openEdition(null, false)}><AudioLines size={27} strokeWidth={2.3}/><span>Daily Signal</span></Link>
       <div className="header-actions"><span className="private"><AudioLines size={13}/>{chinese ? '每日简报' : 'Daily briefing'}</span><button className="archive-toggle" aria-expanded={archiveOpen} aria-controls="archive" onClick={() => setArchiveOpen(!archiveOpen)}><CalendarDays size={16}/>{chinese ? '历史简报' : 'Archive'}<ChevronDown size={14} className={archiveOpen ? 'rotated' : ''}/></button></div>
     </header>
-    {archiveOpen && <section className="archive" id="archive" aria-label="Briefing archive"><div className="archive-heading"><div><span className="eyebrow">{chinese ? '每一天，都在这里' : 'ONE DAY AT A TIME'}</span><h2>{chinese ? '简报档案' : 'The archive'} <small>{dates.length}</small></h2></div><button className="icon-button" aria-label="Close archive" onClick={() => setArchiveOpen(false)}><X size={20}/></button></div><div className="date-list">{dates.map((d, i) => <button key={d} className={d === date ? 'date-button selected' : 'date-button'} aria-pressed={d === date} onClick={() => {setDate(d); setArchiveOpen(false);}}><CalendarDays size={20}/><span><strong>{dateLabel(d, language)}</strong><small>{i === 0 ? (chinese ? '最新一期' : 'Latest edition') : (chinese ? '每日简报' : 'Daily edition')}</small></span><ChevronRight size={17}/></button>)}</div><p>{chinese ? '历史简报、完整文稿和原始来源，随时回看。' : 'Revisit past briefings, complete scripts, and original sources.'}</p></section>}
+    {archiveOpen && <section className="archive" id="archive" aria-label="Briefing archive"><div className="archive-heading"><div><span className="eyebrow">{chinese ? '每一天，都在这里' : 'ONE DAY AT A TIME'}</span><h2>{chinese ? '简报档案' : 'The archive'} <small>{dates.length}</small></h2></div><button className="icon-button" aria-label="Close archive" onClick={() => setArchiveOpen(false)}><X size={20}/></button></div><div className="date-list">{dates.map((d, i) => <button key={d} className={d === date ? 'date-button selected' : 'date-button'} aria-pressed={d === date} onClick={() => openEdition(d)}><CalendarDays size={20}/><span><strong>{dateLabel(d, language)}</strong><small>{i === 0 ? (chinese ? '最新一期' : 'Latest edition') : (chinese ? '每日简报' : 'Daily edition')}</small></span><ChevronRight size={17}/></button>)}</div><p>{chinese ? '历史简报、完整文稿和原始来源，随时回看。' : 'Revisit past briefings, complete scripts, and original sources.'}</p></section>}
 
-    {error ? <section className="empty" role="alert"><h1>Something interrupted the signal.</h1><p>{error}</p><button className="primary-button" onClick={() => location.reload()}>Try again</button></section> : loading ? <section className="empty" role="status"><AudioLines size={32}/><p>Loading your briefing…</p></section> : !edition ? <section className="empty"><h1>The first edition is on its way.</h1><p>Published briefings will appear here.</p></section> : <>
+    {archiveError && !checkedAt ? (
+      <section className="empty" role="alert">
+        <h1>The archive is temporarily unavailable.</h1>
+        <p lang="zh-CN">暂时无法加载简报档案，请稍后重试。</p>
+        <button className="primary-button" onClick={() => location.reload()}>Try again · 重试</button>
+      </section>
+    ) : !checkedAt ? (
+      <section className="empty" role="status"><AudioLines size={32}/><p>Loading your briefing…</p></section>
+    ) : missing || !date ? (
+      <section className="empty" role="status">
+        <h1>{requestedDate === today && delayed ? 'Today’s briefing is delayed.' : missing ? 'This edition is unavailable.' : 'The first edition is on its way.'}</h1>
+        {missing && requestedDate && /^\d{4}-\d{2}-\d{2}$/.test(requestedDate) && <p><time dateTime={requestedDate}>{requestedDate}</time></p>}
+        <p lang="zh-CN">{requestedDate === today && delayed ? '今天的简报延迟发布。' : missing ? '所选日期暂无简报。' : '首期简报将在发布后显示。'}</p>
+        {requestedDate === today && <p>This page checks for updates automatically. <span lang="zh-CN">本页会自动检查更新。</span></p>}
+        {latest && <button className="primary-button" onClick={() => openEdition(null)}>Open latest briefing · 查看最新一期</button>}
+      </section>
+    ) : failedDate === date ? (
+      <section className="empty" role="alert">
+        <h1>This briefing could not be loaded.</h1>
+        <p lang="zh-CN">本期简报加载失败，请重试。</p>
+        <button className="primary-button" onClick={() => location.reload()}>Try again · 重试</button>
+      </section>
+    ) : !edition || edition.date !== date ? (
+      <section className="empty" role="status"><AudioLines size={32}/><p>Loading your briefing…</p></section>
+    ) : <>
+      {(archiveError || newer || waiting) && <div className="edition-notice" role="status" lang={chinese ? 'zh-CN' : 'en'}>
+        {archiveError ? (chinese ? '暂时无法检查更新，稍后将自动重试。' : 'Unable to check for new editions. Retrying automatically.') :
+          newer ? <button onClick={() => openEdition(null)}>{chinese ? `查看最新一期 · ${dateLabel(latest, language, true)}` : `Open the latest briefing · ${dateLabel(latest, language, true)}`}<ChevronRight size={15}/></button> :
+          delayed ? (chinese ? '今天的简报延迟发布，当前显示最近一期。' : 'Today’s briefing is delayed. You’re viewing the latest available edition.') :
+          (chinese ? '今天的简报通常在太平洋时间早上 8 点后发布。' : 'Today’s briefing usually arrives after 8 a.m. Pacific.')}
+      </div>}
       <section className="edition-header">
         <div className="edition-heading"><div><div className="eyebrow">AI · TECHNOLOGY · SOFTWARE</div><h1>{chinese ? `${dateLabel(edition.date, language, true)}简报` : `${dateLabel(edition.date, language).replace(/, \d{4}$/, '')} briefing`}</h1><p className="edition-theme" lang={chinese ? 'zh-CN' : 'en'}>{chinese ? edition.titleZh : edition.title}</p></div><div className="language-switch" role="group" aria-label="Edition language"><button aria-pressed={!chinese} className={!chinese ? 'active' : ''} onClick={() => switchMedia(mode, 'en')}>English</button><button aria-pressed={chinese} className={chinese ? 'active' : ''} onClick={() => switchMedia(mode, 'zh')}>中文</button></div></div>
-        <div className="edition-controls"><div className="mode-switch" role="group" aria-label="Media format"><button aria-pressed={mode === 'audio'} className={mode === 'audio' ? 'active' : ''} onClick={() => switchMedia('audio', language)}><Headphones size={16}/>{chinese ? '收听' : 'Listen'}</button><button aria-pressed={mode === 'video'} className={mode === 'video' ? 'active' : ''} onClick={() => switchMedia('video', language)}><Video size={16}/>{chinese ? '观看' : 'Watch'}</button></div><span className="edition-meta">{chinese ? '中文' : 'English'} <i>·</i> {formatTime(duration)} <i>·</i> {edition.items.length} {chinese ? '条动态' : 'stories'}</span><span className="news-window">{chinese ? '新闻日期' : 'News from'} {dateLabel(edition.newsDate, language, true)} · Pacific</span></div>
+        <div className="edition-controls">{formatSwitch(false)}<span className="edition-meta">{chinese ? '中文' : 'English'} <i>·</i> {formatTime(duration)} <i>·</i> {edition.items.length} {chinese ? '条动态' : edition.items.length === 1 ? 'story' : 'stories'}</span><span className="news-window">{chinese ? '新闻日期' : 'News from'} {dateLabel(edition.newsDate, language, true)} · Pacific</span></div>
       </section>
       <div className="mobile-detail-header"><button onClick={() => {setMobileDetail(false); window.scrollTo({top: 0, behavior: 'instant'});}}><ArrowLeft size={17}/>{chinese ? '全部章节' : 'All chapters'}</button><span>{dateLabel(edition.date, language, true)}</span></div>
       <section className="workspace" id="workspace" aria-label="Chapter workspace">
-        <aside className="chapter-sidebar"><div className="chapter-heading"><h2>{chinese ? '章节' : 'Chapters'}</h2><span>{chapters.length}</span></div><label className="chapter-search"><Search size={15}/><input aria-label={chinese ? '搜索章节' : 'Search chapters'} placeholder={chinese ? '查找话题' : 'Find a topic'} value={query} onChange={e => setQuery(e.target.value)}/>{query && <button aria-label="Clear search" onClick={() => setQuery('')}><X size={14}/></button>}</label><nav className="chapter-list" aria-label="Briefing chapters">{filteredChapters.map(chapter => <button key={chapter.id} className={selected?.id === chapter.id ? 'chapter active' : 'chapter'} aria-current={selected?.id === chapter.id ? 'true' : undefined} onClick={() => selectChapter(chapter)} aria-label={`${chapterTitle(chapter, language)}${chapter.start ? ', ' + formatTime(chapter.start[language]) : ''}`}><span className="chapter-time">{chapter.start ? formatTime(chapter.start[language]) : <FileText size={14}/>}</span><span>{chapterTitle(chapter, language)}</span>{selected?.id === chapter.id ? <AudioLines size={16} className={playing ? 'is-playing' : ''}/> : <ChevronRight className="chapter-arrow" size={15}/>}</button>)}</nav>{!filteredChapters.length && <p className="no-results">{chinese ? '没有匹配的章节。' : 'No chapters match your search.'}</p>}<p className="chapter-help">{chinese ? '选择话题即可跳转。切换语言时，从同一话题的开头收听。' : 'Choose a chapter to seek. Switching languages starts the same topic in the other recording.'}</p></aside>
-        <article className="chapter-detail" lang={chinese ? 'zh-CN' : 'en'} aria-label="Selected chapter">
+        <aside className="chapter-sidebar"><div className="chapter-heading"><h2>{chinese ? '章节' : 'Chapters'}</h2><span>{chapters.length}</span></div><label className="chapter-search"><Search size={15}/><input aria-label={chinese ? '搜索章节' : 'Search chapters'} placeholder={chinese ? '查找话题' : 'Find a topic'} value={query} onChange={e => {setReadingDate(date); setQuery(e.target.value);}}/>{query && <button aria-label="Clear search" onClick={() => setQuery('')}><X size={14}/></button>}</label><nav className="chapter-list" aria-label="Briefing chapters">{filteredChapters.map(chapter => <button key={chapter.id} className={selected?.id === chapter.id ? 'chapter active' : 'chapter'} aria-current={selected?.id === chapter.id ? 'true' : undefined} onClick={() => selectChapter(chapter)} aria-label={`${chapterTitle(chapter, language)}${chapter.start ? ', ' + formatTime(chapter.start[language]) : ''}`}><span className="chapter-time">{chapter.start ? formatTime(chapter.start[language]) : <FileText size={14}/>}</span><span>{chapterTitle(chapter, language)}</span>{selected?.id === chapter.id ? <AudioLines size={16} className={playing ? 'is-playing' : ''}/> : <ChevronRight className="chapter-arrow" size={15}/>}</button>)}</nav>{!filteredChapters.length && <p className="no-results">{chinese ? '没有匹配的章节。' : 'No chapters match your search.'}</p>}<p className="chapter-help">{chinese ? '选择话题即可跳转。切换语言时，从同一话题的开头收听。' : 'Choose a chapter to seek. Switching languages starts the same topic in the other recording.'}</p></aside>
+        <article className="chapter-detail" lang={chinese ? 'zh-CN' : 'en'} aria-label="Selected chapter" onClickCapture={() => setReadingDate(date)} onKeyDownCapture={() => setReadingDate(date)}>
           <div className="chapter-detail-top"><span className="story-kicker">{storyLabel}{story && <><span>/</span>{story.category}</>}</span><div className="language-switch mobile-language" role="group" aria-label="Chapter language"><button aria-pressed={!chinese} className={!chinese ? 'active' : ''} onClick={() => switchMedia(mode, 'en')}>English</button><button aria-pressed={chinese} className={chinese ? 'active' : ''} onClick={() => switchMedia(mode, 'zh')}>中文</button></div></div>
           <h2>{chapterTitle(selected, language)}</h2>{story?.community && <p className="community-meta">HN · {story.community.points} {chinese ? "积分" : "points"} · {story.community.comments} {chinese ? "评论" : "comments"} · {chinese ? `抽样 ${story.community.sampleSize} 条评论` : `${story.community.sampleSize} comments sampled`}</p>}
-          <div className="chapter-caption"><span>{selected?.start ? `${chinese ? '开始于' : 'Begins at'} ${formatTime(selected.start[language])}` : (chinese ? '本话题尚无时间标记' : 'Chapter timing not yet available')}</span>{selected?.start && <button onClick={() => {seek(selected.start![language]); if (mediaRef.current?.paused) togglePlayback();}}><Play size={12} fill="currentColor"/>{chinese ? '播放本章' : 'Play chapter'}</button>}</div>
-          <div className="mobile-format-switch mode-switch" role="group" aria-label="Chapter media format"><button aria-pressed={mode === 'audio'} className={mode === 'audio' ? 'active' : ''} onClick={() => switchMedia('audio', language)}><Headphones size={14}/>{chinese ? '收听' : 'Listen'}</button><button aria-pressed={mode === 'video'} className={mode === 'video' ? 'active' : ''} onClick={() => switchMedia('video', language)}><Video size={14}/>{chinese ? '观看' : 'Watch'}</button></div>
-          {mode === 'video' && <div className="video-panel">{track?.video ? <video key={date + language + 'video'} ref={node => {mediaRef.current = node;}} controls playsInline preload="metadata" poster={mediaUrl(track.poster)} src={mediaUrl(track.video)} {...mediaEvents} aria-label={chinese ? '中文版视频简报' : 'English video briefing'}/> : <p className="media-message">{chinese ? '此版本尚未发布。请切换到收听。' : 'Video has not been published yet. Choose Listen for audio.'}</p>}<span>{chinese ? '配音播客视频 · AI 合成语音' : 'Narrated briefing · AI-generated voice'}</span></div>}
+          <div className="chapter-caption"><span>{selected?.start ? `${chinese ? '开始于' : 'Begins at'} ${formatTime(selected.start[language])}` : (chinese ? '本话题尚无时间标记' : 'Chapter timing not yet available')}</span>{selected?.start && mediaSource && <button onClick={() => {seek(selected.start![language]); if (mediaRef.current?.paused) togglePlayback();}}><Play size={12} fill="currentColor"/>{chinese ? '播放本章' : 'Play chapter'}</button>}</div>
+          {formatSwitch(true)}
+          {mode === 'video' && track?.video && <div className="video-panel"><video key={date + language + 'video'} ref={node => {mediaRef.current = node;}} controls playsInline preload="metadata" poster={mediaUrl(track.poster)} src={mediaUrl(track.video)} {...mediaEvents} aria-label={chinese ? '中文版视频简报' : 'English video briefing'}/><span>{chinese ? '配音播客视频 · AI 合成语音' : 'Narrated briefing · AI-generated voice'}</span></div>}
           {mode === 'audio' && track?.audio && <audio key={date + language + 'audio'} ref={node => {mediaRef.current = node;}} preload="metadata" src={mediaUrl(track.audio)} {...mediaEvents} aria-label={chinese ? '中文音频简报' : 'English audio briefing'}/>}
           {!mediaSource && mode === 'audio' && <p className="media-message" role="status">{chinese ? '音频尚未发布，请阅读本期简报。' : 'Audio has not been published yet. You can still read the briefing.'}</p>}
-          {mediaError && <p className="media-message" role="alert">{chinese ? '暂时无法播放。请切换收听或观看，或刷新后重试。' : 'Playback is unavailable. Try the other format, or refresh and try again.'}</p>}
+          {mediaError && <p className="media-message" role="alert">{chinese ? '暂时无法播放，请刷新后重试。' : 'Playback is unavailable. Refresh and try again.'}</p>}
           {playNotice && <p className="media-message" role="status">{chinese ? '请按播放键继续。' : 'Press Play to continue playback.'}</p>}
           <div className="content-tabs" role="tablist" aria-label={chinese ? '章节内容' : 'Chapter content'}>{(['summary', 'script', 'sources'] as ContentTab[]).map(name => <button key={name} id={'tab-' + name} role="tab" aria-selected={tab === name} aria-controls={'panel-' + name} tabIndex={tab === name ? 0 : -1} onKeyDown={e => tabKey(e, name)} onClick={() => setTab(name)}>{name === 'summary' ? (chinese ? '摘要' : 'Summary') : name === 'script' ? (chinese ? '音频文稿' : 'Audio script') : <>{chinese ? '来源' : 'Sources'} <span>{sourceCount}</span></>}</button>)}</div>
           <div className="tab-content" id={'panel-' + tab} role="tabpanel" aria-labelledby={'tab-' + tab} tabIndex={0}>
